@@ -417,7 +417,7 @@ export function migrate(p: Project): Project {
       );
     }
     worksheet.mode ??= "global";
-    worksheet.zoom ??= 1;
+    worksheet.zoom = Number.isFinite(worksheet.zoom) ? Math.max(.1, Math.min(2, worksheet.zoom!)) : 1;
     worksheet.print ??= { showGateNames: false, showGatePercentages: false };
     if (!Array.isArray(worksheet.printPages) || !worksheet.printPages.length)
       worksheet.printPages = [{ id: uid(), left: 0, top: 0, orientation: "landscape" }];

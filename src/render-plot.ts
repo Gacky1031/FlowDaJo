@@ -194,7 +194,7 @@ function contours(
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
   const selected = den.contours;
-  selected.forEach((line, index) => {
+  selected.forEach((line) => {
     const n = Math.min(line.x.length, line.y.length);
     if (n < 2) return;
     ctx.beginPath();
@@ -214,7 +214,7 @@ function contours(
     }
     const ink = rgb(strokeColor);
     ctx.strokeStyle = dark
-      ? `rgba(${ink.join(",")},${0.5 + (0.45 * index) / Math.max(1, selected.length - 1)})`
+      ? `rgba(${ink.join(",")},0.85)`
       : "rgba(255,255,255,.82)";
     ctx.lineWidth = dark ? 1.15 : 1;
     ctx.stroke();
@@ -321,9 +321,7 @@ function histogramLegend(ctx: CanvasRenderingContext2D, g: ReturnType<typeof geo
       while (text.length > 3 && ctx.measureText(text).width > available) text = text.slice(0, -2) + "…";
       return text;
     });
-    const width = Math.min(available, Math.max(...labels.map((label) => ctx.measureText(label).width))) + 27;
     const left = g.left, top = 25;
-    ctx.fillStyle = "rgba(255,255,255,.93)"; ctx.fillRect(left, top, width, sources.length * 15 + 5);
     sources.forEach((source, index) => {
       const y = top + 10 + index * 15;
       ctx.strokeStyle = source.color ?? color; ctx.beginPath(); ctx.moveTo(left + 4, y); ctx.lineTo(left + 19, y); ctx.stroke();
@@ -348,8 +346,8 @@ export function drawPlot(
   canvas.style.width = `${g.w}px`;
   canvas.style.height = `${g.h}px`;
   ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
-  ctx.fillStyle = "#fff";
-  ctx.fillRect(0, 0, g.w, g.h);
+  // The card supplies the on-screen white background. Keep the bitmap alpha
+  // clear so clipboard exports preserve transparent space between marks.
   ctx.font = "11px Segoe UI, Arial, sans-serif";
   ctx.textBaseline = "middle";
 

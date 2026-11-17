@@ -1,5 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
 import { clickDemo } from "./helpers";
+import { writeFileSync } from "node:fs";
 
 async function drawGate(page: Page) {
   await expect(page.locator(".status")).not.toHaveClass(/pending/);
@@ -17,7 +18,7 @@ async function drawGate(page: Page) {
 test("gate outlines and labels can be forced to black without changing the gate color", async ({ page }) => {
   await page.goto("/");
   await clickDemo(page);
-  await expect(page.locator(".statistics")).toContainText("16,000");
+  await expect(page.locator(".statistics")).toContainText("16,000", { timeout: 30_000 });
   await drawGate(page);
   const stage = page.locator(".plot-stage").first();
   const outline = stage.locator("g.gate-shape").first();
@@ -50,7 +51,7 @@ test("plot context menu copies only that plot to the clipboard as a PNG", async 
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto("/");
   await clickDemo(page);
-  await expect(page.locator(".statistics")).toContainText("16,000");
+  await expect(page.locator(".statistics")).toContainText("16,000", { timeout: 30_000 });
   await drawGate(page);
   const stage = page.locator(".plot-stage").first();
   const box = (await stage.boundingBox())!;
@@ -68,3 +69,82 @@ test("plot context menu copies only that plot to the clipboard as a PNG", async 
   expect(image.height).toBeGreaterThanOrEqual(box.height);
   expect(image.height).toBeLessThan(box.height * 2.5);
 });
+
+test("transparent PNG copying preserves axes under zoom, combines selection and supports Ctrl+C", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto("/");
+  await clickDemo(page);
+  await expect(page.locator(".statistics")).toContainText("16,000", { timeout: 30_000 });
+  await expect(page.locator(".status")).not.toHaveClass(/pending/, { timeout: 30_000 });
+  const image = async () => page.evaluate(async () => {
+    const [item] = await navigator.clipboard.read();
+    const blob = await item.getType("image/png");
+    const bitmap = await createImageBitmap(blob);
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width; canvas.height = bitmap.height;
+    const ctx = canvas.getContext("2d")!;
+    ctx.drawImage(bitmap, 0, 0);
+    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    const rows = Array.from({ length: canvas.height }, (_, row) => {
+      let count = 0;
+      for (let x = 50; x < canvas.width - 20; x++) {
+        const i = (row * canvas.width + x) * 4;
+        if (pixels[i + 3] > 50 && pixels[i] < 100 && pixels[i + 1] < 100 && pixels[i + 2] < 100) count++;
+      }
+      return count;
+    });
+    bitmap.close();
+    return { width: canvas.width, height: canvas.height, cornerAlpha: pixels[3], rows, url: canvas.toDataURL() };
+  });
+  const copyFromMenu = async (multiple = false) => {
+    await navigatorClipboardText(page, "before menu copy");
+    await page.locator(".plot-card .grip").first().click({ button: "right" });
+    await page.getByRole("menuitem", { name: multiple ? "選択した2プロットをクリップボードにコピー (Ctrl+C)" : "このプロットをクリップボードにコピー", exact: true }).click();
+    await expect(page.locator(".status")).toContainText("クリップボードにコピーしました");
+    await expect.poll(async () => page.evaluate(async () => (await navigator.clipboard.read())[0].types.includes("image/png"))).toBe(true);
+  };
+  await copyFromMenu();
+  const full = await image();
+  expect(full.cornerAlpha).toBe(0);
+  for (let i = 0; i < 6; i++) await page.locator("#zoom-out").click();
+  await expect(page.locator("#zoom-value")).toHaveText("40%");
+  await copyFromMenu();
+  const small = await image();
+  expect(Math.abs(small.width - full.width)).toBeLessThanOrEqual(2);
+  expect(Math.abs(small.height - full.height)).toBeLessThanOrEqual(2);
+  expect(small.cornerAlpha).toBe(0);
+  const titleRow = (source: typeof full) => source.rows.findLastIndex((count) => count > 2);
+  expect(Math.abs(titleRow(small) - titleRow(full))).toBeLessThanOrEqual(2);
+  expect(titleRow(small)).toBeGreaterThan(small.height - 25);
+  writeFileSync("artifacts/clipboard-transparent-zoom.png", Buffer.from(small.url.split(",")[1], "base64"));
+
+  await page.locator("[data-duplicate]").first().click();
+  await expect(page.locator(".status")).not.toHaveClass(/pending/, { timeout: 30_000 });
+  for (const box of await page.locator("[data-select-card]").all()) await box.check();
+  await copyFromMenu(true);
+  const combined = await image();
+  expect(combined.width).toBeGreaterThan(full.width * 1.9);
+  expect(Math.abs(combined.height - full.height)).toBeLessThanOrEqual(2);
+  expect(combined.cornerAlpha).toBe(0);
+  await navigatorClipboardText(page, "before shortcut");
+  await page.keyboard.press("Control+c");
+  await expect.poll(async () => page.evaluate(async () => (await navigator.clipboard.read())[0].types.includes("image/png"))).toBe(true);
+  const shortcut = await image();
+  expect(shortcut.width).toBe(combined.width);
+  expect(shortcut.height).toBe(combined.height);
+  writeFileSync("artifacts/clipboard-multiple-transparent.png", Buffer.from(shortcut.url.split(",")[1], "base64"));
+  // Text editing keeps the platform's ordinary text-copy behavior.
+  await page.locator("#experiment").fill("Copy text normally");
+  await page.locator("#experiment").selectText();
+  await page.keyboard.press("Control+c");
+  await expect.poll(() => page.evaluate(() => navigator.clipboard.readText())).toBe("Copy text normally");
+  await page.locator("#zoom-reset").click();
+  await page.locator("[data-mode]").first().selectOption("contour");
+  await expect(page.locator(".status")).not.toHaveClass(/pending/, { timeout: 30_000 });
+  await expect(page.locator(".plot-error:visible")).toHaveCount(0);
+  await page.locator(".plot-stage").first().screenshot({ path: "artifacts/contour-gaussian-estimate.png" });
+});
+
+async function navigatorClipboardText(page: Page, text: string) {
+  await page.evaluate((text) => navigator.clipboard.writeText(text), text);
+}

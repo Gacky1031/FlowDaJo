@@ -333,10 +333,25 @@ axis_ticks <- function(axis, display_range) {
   lapply(seq_along(at),function(i) list(value=unname(at[i]),label=label[i],major=major[i]))
 }
 
-smooth_grid <- function(z) {
-  nr<-nrow(z);nc<-ncol(z);out<-matrix(0,nr,nc);k<-c(1,2,1)
-  for(i in -1:1) for(j in -1:1) out<-out+z[pmax(1,pmin(nr,seq_len(nr)+i)),pmax(1,pmin(nc,seq_len(nc)+j)),drop=FALSE]*k[i+2]*k[j+2]/16
-  out
+smooth_grid <- function(z,sigma_x=1,sigma_y=1) {
+  # Separable Gaussian KDE on the display-coordinate grid. Reflect the kernel
+  # at the boundary and conserve event mass after smoothing.
+  nr<-nrow(z);nc<-ncol(z)
+  convolve <- function(values,sigma,side) {
+    radius<-ceiling(3*sigma);offsets<-seq(-radius,radius)
+    weights<-exp(-.5*(offsets/sigma)^2);weights<-weights/sum(weights)
+    n<-if(side==1)nr else nc;out<-matrix(0,nr,nc)
+    for(i in seq_along(offsets)) {
+      index<-seq_len(n)+offsets[i]
+      index[index<1]<-2-index[index<1]
+      index[index>n]<-2*n-index[index>n]
+      out<-out+(if(side==1)values[index,,drop=FALSE]else values[,index,drop=FALSE])*weights[i]
+    }
+    out
+  }
+  result<-convolve(convolve(z,sigma_x,1),sigma_y,2)
+  if(sum(result)>0)result<-result*sum(z)/sum(result)
+  result
 }
 
 density_grid <- function(x,y,xr,yr,bins=128L,smoothing=TRUE,contour_percent=10) {
@@ -346,7 +361,18 @@ density_grid <- function(x,y,xr,yr,bins=128L,smoothing=TRUE,contour_percent=10) 
   xi <- pmin(bins,pmax(1L,floor((x-xr[1])/diff(xr)*bins)+1L))
   yi <- pmin(bins,pmax(1L,floor((y-yr[1])/diff(yr)*bins)+1L))
   z <- matrix(tabulate(xi+(yi-1L)*bins,nbins=bins*bins),bins,bins)
-  if(isTRUE(smoothing) && length(x)) { z <- smooth_grid(smooth_grid(z)); total_z <- sum(z); if(total_z>0) z <- z*length(x)/total_z }
+  if(isTRUE(smoothing) && length(x)) {
+    bandwidth <- function(values,range) {
+      spread<-if(length(values)>1)sd(values)else 0
+      robust<-IQR(values)/1.349
+      if(is.finite(robust) && robust>0)spread<-min(spread,robust)
+      if(!is.finite(spread))spread<-0
+      # Scott's n^(-1/6) bandwidth for two-dimensional densities, expressed
+      # in bins so switching grid resolution does not change the estimate.
+      max(1,min(bins/10,spread/diff(range)*bins*length(values)^(-1/6)))
+    }
+    z<-smooth_grid(z,bandwidth(x,xr),bandwidth(y,yr))
+  }
   centers_x <- seq(xr[1]+diff(xr)/(2*bins),xr[2]-diff(xr)/(2*bins),length.out=bins)
   centers_y <- seq(yr[1]+diff(yr)/(2*bins),yr[2]-diff(yr)/(2*bins),length.out=bins)
   requested <- as.numeric(unlist(contour_percent %||% 10))
@@ -356,7 +382,13 @@ density_grid <- function(x,y,xr,yr,bins=128L,smoothing=TRUE,contour_percent=10) 
   positive <- sort(as.vector(z[z>0]),decreasing=TRUE); levels <- numeric()
   if(length(positive)) for(f in fractions) levels <- c(levels,positive[which(cumsum(positive)>=f*sum(positive))[1]])
   levels <- sort(unique(levels)); masses <- if(sum(z)>0) vapply(levels,function(l) sum(z[z>=l])/sum(z),0) else numeric()
-  cls <- if(length(levels)) grDevices::contourLines(centers_x,centers_y,z,levels=levels) else list()
+  # One zero-density border lets contourLines close islands that would
+  # otherwise terminate at the outermost grid centers. Plot clipping still
+  # respects the user's axis limits.
+  padded<-matrix(0,bins+2,bins+2);padded[2:(bins+1),2:(bins+1)]<-z
+  cls <- if(length(levels)) grDevices::contourLines(
+    c(centers_x[1]-diff(xr)/bins,centers_x,tail(centers_x,1)+diff(xr)/bins),
+    c(centers_y[1]-diff(yr)/bins,centers_y,tail(centers_y,1)+diff(yr)/bins),padded,levels=levels) else list()
   contours <- lapply(cls,function(cl) list(level=cl$level,x=I(cl$x),y=I(cl$y)))
   list(x=I(centers_x),y=I(centers_y),z=I(as.vector(z)),levels=I(levels),massFractions=I(masses),contours=contours,.matrix=z,.ok=ok,.xi=xi,.yi=yi)
 }
@@ -445,11 +477,13 @@ worksheet_plot <- function(entry, card, s, p=NULL, storage=NULL) {
     cdf <- list(x=I(values),y=I(if(length(values)) 100*seq_along(values)/length(values) else numeric()),condition="selected events with finite x inside xRange")
     yr <- c(0,100); shown_count <- length(values); index <- integer()
   } else if(mode %in% c("density","contour","pseudocolor","zebra")) {
-    dg <- density_grid(pmax(xr[1],pmin(xr[2],render_x[pool])),pmax(yr[1],pmin(yr[2],render_y[pool])),xr,yr,card$bins %||% 128L,card$smoothing %||% TRUE,card$contourPercent %||% 10)
+    dg <- density_grid(render_x[pool],render_y[pool],xr,yr,card$bins %||% 128L,card$smoothing %||% TRUE,card$contourPercent %||% 10)
     density <- dg[c("x","y","z","levels","massFractions","contours")]
     if(length(index)) {
       xi <- pmin(length(dg$x),pmax(1L,floor((render_x[index]-xr[1])/diff(xr)*length(dg$x))+1L)); yi <- pmin(length(dg$y),pmax(1L,floor((render_y[index]-yr[1])/diff(yr)*length(dg$y))+1L))
       point_density <- dg$.matrix[cbind(xi,yi)]
+      outside<-render_x[index]<xr[1]|render_x[index]>xr[2]|render_y[index]<yr[1]|render_y[index]>yr[2]
+      point_density[outside]<-0
     }
   }
   axis_eligible <- function(g) {
@@ -615,15 +649,40 @@ draw_histogram_legend <- function(d,compact=FALSE) {
       source$sampleName," | ",paste(c("All events",unlist(source$population)),collapse=" / ")," · N=",format(source$total,big.mark=",",scientific=FALSE)),"")
     labels <- vapply(labels,function(label)fit_pdf_text(label,max(.2,par("pin")[1]-.3),if(compact).51 else .62),"")
     usr <- par("usr")
-    above <- grconvertY(grconvertY(usr[4],from="user",to="inches")+histogram_legend_lines(d,compact)*par("csi"),from="inches",to="user")
+    above <- grconvertY(grconvertY(usr[4],from="user",to="inches")+histogram_legend_lines(d,compact)*par("csi")*par("mex"),from="inches",to="user")
     legend(usr[1],above,legend=labels,col=vapply(series,function(source)source$color %||% d$color,""),lwd=1.4,
       cex=if(compact).51 else .62,bty="n",xpd=NA,x.intersp=.6,y.intersp=1.1)
   }
 }
-draw_card <- function(card,d,compact=FALSE,sample_info=NULL) {
+# Worksheet coordinates are CSS pixels, whereas a PDF figure is measured in
+# inches. Scale typography with the whole chart instead of reserving the same
+# physical margins for a 24-plot page as for a single large plot.
+worksheet_card_layout <- function(card,d,figure_size=par("fin")) {
+  stage_width <- max(120,(card$width %||% 344)-2)
+  stage_height <- max(120,(card$height %||% 314)-61)
+  legend_height <- if(identical(d$mode,"histogram") && length(d$histogramSeries %||% list())>1)
+    length(d$histogramSeries)*15+8 else 0
+  margins <- c(53,70,min(25+legend_height,stage_height*.6),30)
+  list(scale=min(figure_size/c(stage_width,stage_height))*96,
+    mai=margins/c(stage_height,stage_width,stage_height,stage_width)*
+      figure_size[c(2,1,2,1)])
+}
+draw_worksheet_card <- function(card,d,project,statistics=list(),sample_info=NULL) {
+  saved <- par(c("ps","mex","mgp","tcl","lwd","mai"))
+  on.exit(par(saved),add=TRUE)
+  layout <- worksheet_card_layout(card,d)
+  par(ps=12*layout$scale,mex=layout$scale,mgp=c(3,.65,0),tcl=-.25,
+    lwd=layout$scale,mai=layout$mai)
+  draw_card(card,d,TRUE,sample_info,worksheet_layout=TRUE)
+  draw_child_gates(card,d,project,statistics)
+}
+
+draw_card <- function(card,d,compact=FALSE,sample_info=NULL,worksheet_layout=FALSE) {
   mode<-d$mode;hist_label<-switch(d$histogramNormalize,count="Count",percent="% of events",max="% Max",mode="Normalized to Mode",modal="Normalized to Mode","Count")
   legend_lines <- histogram_legend_lines(d,compact)
-  margins <- par("mar"); margins[3] <- margins[3]+legend_lines; par(mar=margins)
+  if(!worksheet_layout) {
+    margins <- par("mar"); margins[3] <- margins[3]+legend_lines; par(mar=margins)
+  }
   plot(NA,xlim=unlist(d$xRange),ylim=unlist(d$yRange),axes=FALSE,xaxs="i",yaxs="i",xlab="",ylab="",main=NULL)
   col<-d$color;alpha<-d$dotOpacity;den<-d$density;pd<-unlist(d$pointDensity)
   xs<-unlist(d$xValues);ys<-unlist(d$yValues)
@@ -963,8 +1022,7 @@ export_print_pages <- function(req,data,cards,widgets) {
           matched_sample <- Filter(function(s)identical(s$id,sid),req$project$samples)
           report_sample <- if(length(matched_sample))matched_sample[[1]] else NULL
           if(isTRUE(value$reportPopulationMissing)) draw_missing_population(value) else {
-            draw_card(value,d,compact,report_sample)
-            draw_child_gates(value,d,req$project,data$stats[[d$sampleId]] %||% list())
+            draw_worksheet_card(value,d,req$project,data$stats[[d$sampleId]] %||% list(),report_sample)
           }
         } else if(identical(item$kind,"compensation")) {
           draw_compensation_widget(value,req$project,req$sampleId)

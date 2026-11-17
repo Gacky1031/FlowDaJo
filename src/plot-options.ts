@@ -2,7 +2,8 @@ import type { WorksheetPlot, PlotStyle, PlotMode } from "./types";
 import { plotModes } from "./model";
 export function editPlotOptions(
   c: WorksheetPlot,
-  apply: (value: PlotStyle & { mode: PlotMode }) => void,
+  apply: (value: Partial<PlotStyle & { mode: PlotMode }>) => void,
+  targets: WorksheetPlot[] = [c],
 ) {
   const dialog = document.createElement("dialog");
   dialog.className = "axis-dialog";
@@ -10,6 +11,21 @@ export function editPlotOptions(
   dialog.innerHTML = `<form><div class="axis-dialog-heading"><h2>プロット表示設定</h2><button type="button" data-close aria-label="閉じる">×</button></div><label>表示形式<select name="mode">${plotModes.map((m) => `<option value="${m.value}">${m.label}</option>`).join("")}</select></label><fieldset><legend>ワークシート・PDFの表示</legend><label class="check"><input name="showGateNames" type="checkbox"> 分画名を表示</label><label class="check"><input name="showGatePercentages" type="checkbox"> 分画の割合を表示</label><label class="check"><input name="blackGateOutlines" type="checkbox"> ゲートの枠を黒で表示</label><label class="check"><input name="blackGateLabels" type="checkbox"> 分画名・割合を黒で表示</label><label>分画ラベルの文字サイズ (pt)<input name="gateLabelFontSizePt" type="number" min="6" max="24" step="0.25"></label><p class="hint">ワークシートとPDFに反映します。分画名・割合のラベルはドラッグで移動できます。</p><button type="button" data-reset-labels>分画ラベル位置を既定に戻す</button><label class="check"><input name="showXAxis" type="checkbox"> X軸を表示</label></fieldset><fieldset><legend>タイトル・目盛り</legend><label class="check"><input name="showPlotTitle" type="checkbox"> プロットのタイトルを表示</label><label class="check"><input name="showXTitle" type="checkbox"> X軸のタイトルを表示</label><label class="check"><input name="showYTitle" type="checkbox"> Y軸のタイトルを表示</label><label class="check"><input name="showTicks" type="checkbox"> 軸の目盛り（Tick）を表示</label><p class="hint">プロットのタイトルは、PDFではサンプル名・分画・イベント数、ワークシートではイベント数の表示です。非表示にした軸タイトルのチャンネルは、右クリックメニューの「軸・表示分画を変更…」で変更できます。</p></fieldset><fieldset><legend>点と色</legend><div class="two"><label>点の大きさ (px)<input name="dotSize" type="number" min="0.5" max="8" step="0.1"></label><label>不透明度 (0–1)<input name="dotOpacity" type="number" min="0.05" max="1" step="0.05"></label></div><label>点・ヒストグラムの色<input name="color" type="color"></label></fieldset><fieldset><legend>密度 / 等高線</legend><label class="check"><input name="smoothing" type="checkbox">平滑化する</label><label class="check"><input name="showOutliers" type="checkbox">最外等高線の外のイベントも点で表示</label><label>等高線の確率間隔<select name="contourPercent"><option value="5">5%</option><option value="10">10%</option><option value="20">20%</option></select></label><p class="hint">密度計算には表示範囲内の全イベントを使用します。点の描画は最大12,000イベントです。</p></fieldset><fieldset><legend>Histogram / CDF</legend><label class="check"><input name="histogramSmoothing" type="checkbox">ヒストグラムを平滑化する</label><div class="two"><label>ビン数<select name="bins"><option value="64">64</option><option value="128">128</option><option value="256">256</option><option value="512">512</option></select></label><label>ヒストグラム縦軸<select name="histogramNormalize"><option value="count">Count</option><option value="percent">% of events</option><option value="max">%max</option><option value="mode">Modal</option></select></label></div><p class="hint">%maxとModalは各曲線のピークを100に揃えます。平滑化は生の細胞数やゲート判定を変えません。CDFは累積割合（%）です。</p></fieldset><div class="axis-dialog-actions"><button type="button" data-default>既定値</button><span class="spacer"></span><button type="button" data-cancel>キャンセル</button><button type="submit" class="primary">表示設定を適用</button></div></form>`;
   const form = dialog.querySelector("form")!;
   const el = (key: string) => form.elements.namedItem(key) as HTMLInputElement;
+  const edited = new Set<string>();
+  const multiple = targets.length > 1;
+  if (multiple) {
+    dialog.querySelector("h2")!.textContent = `${targets.length}プロットの表示設定`;
+    const hint = document.createElement("p");
+    hint.className = "hint";
+    hint.textContent = "変更した項目だけを選択中の全プロットへ適用します。その他の設定・ラベル位置は各プロットで保持します。";
+    dialog.querySelector(".axis-dialog-heading")!.after(hint);
+  }
+  const trackEdit = (event: Event) => {
+    const input = event.target as HTMLInputElement;
+    if (input.name) edited.add(input.name);
+  };
+  form.addEventListener("input", trackEdit);
+  form.addEventListener("change", trackEdit);
   let resetLabelPositions = false;
   dialog.querySelector<HTMLElement>("[data-reset-labels]")!.onclick = (event) => {
     resetLabelPositions = true;
@@ -39,6 +55,7 @@ export function editPlotOptions(
     el("showXTitle").checked = value.showXTitle !== false;
     el("showYTitle").checked = value.showYTitle !== false;
     el("showTicks").checked = value.showTicks !== false;
+    form.querySelectorAll<HTMLInputElement>('input[type="checkbox"]').forEach((input) => { input.indeterminate = false; });
   }
   const close = () => {
     dialog.close();
@@ -56,7 +73,7 @@ export function editPlotOptions(
     e.preventDefault();
     close();
   });
-  dialog.querySelector<HTMLElement>("[data-default]")!.onclick = () =>
+  dialog.querySelector<HTMLElement>("[data-default]")!.onclick = () => {
     fill({
       ...c,
       dotSize: 1.6,
@@ -79,6 +96,8 @@ export function editPlotOptions(
       bins: c.mode === "histogram" ? 256 : 128,
       histogramNormalize: "count",
     });
+    form.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input[name], select[name]").forEach((input) => edited.add(input.name));
+  };
   form.onsubmit = (e) => {
     e.preventDefault();
     if (!form.reportValidity()) return;
@@ -106,10 +125,18 @@ export function editPlotOptions(
       histogramNormalize: el("histogramNormalize")
         .value as PlotStyle["histogramNormalize"],
     };
+    const patch = multiple ? Object.fromEntries(Object.entries(value).filter(([key]) =>
+      edited.has(key) || (key === "gateLabelPositions" && resetLabelPositions))) : value;
     close();
-    apply(value);
+    apply(patch);
   };
   fill(c);
+  if (multiple) {
+    form.querySelectorAll<HTMLInputElement>('input[type="checkbox"][name]').forEach((input) => {
+      const key = input.name as keyof PlotStyle;
+      input.indeterminate = targets.some((target) => target[key] !== c[key]);
+    });
+  }
   document.body.append(dialog);
   dialog.showModal();
 }

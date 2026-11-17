@@ -1939,11 +1939,13 @@ function parentPopulation(c: WorksheetPlot) {
 }
 function plotOptions(c: WorksheetPlot) {
   activate(c.id);
+  const targets = selectedCards.has(c.id) ? selectedPlots() : [c];
   editPlotOptions(c, (value) => {
+    if (!Object.keys(value).length) return;
     remember();
-    Object.assign(c, value);
+    for (const target of targets) Object.assign(target, structuredClone(value));
     changed();
-  });
+  }, targets);
 }
 function duplicatePlot(source: WorksheetPlot) {
   remember();
@@ -2642,6 +2644,8 @@ function plotSettingsActions(): MenuAction[] {
     ] : []),
     { label: `${prefix}軸・表示分画を変更…`, disabled: targets.every((plot) => !cardSample(plot)), run: () => batchPlotSettingsDialog("all") },
     { label: `${prefix}ゲート輪郭を選択…`, disabled: !hasGateChoices, run: () => batchPlotSettingsDialog("gates") },
+    { label: targets.length > 1 ? `${prefix}表示設定…` : "プロット表示設定…", run: () => plotOptions(targets[0]) },
+    { label: targets.length > 1 ? `選択した${targets.length}プロットをクリップボードにコピー (Ctrl+C)` : "このプロットをクリップボードにコピー", run: () => void copyPlot(targets[0]) },
     { label: "Normal: 選択項目を他サンプルへ展開…", disabled: worksheetMode() !== "normal", run: () => batchWorksheetItemsToSamples() },
   ];
 }
@@ -2731,7 +2735,6 @@ function openPlotMenu(c: WorksheetPlot, e: MouseEvent, hits: Gate[]) {
   }
   contextMenu(e.clientX, e.clientY, selectedPlots().length > 1 ? `${selectedPlots().length}プロットを選択中` : "プロット", [
     ...plotSettingsActions(),
-    { label: "プロット表示設定…", run: () => plotOptions(c) },
     {
       label: "親集団に戻る",
       run: () => parentPopulation(c),
@@ -2753,7 +2756,6 @@ function openPlotMenu(c: WorksheetPlot, e: MouseEvent, hits: Gate[]) {
         changed();
       },
     },
-    { label: "このプロットをクリップボードにコピー", run: () => void copyPlot(c) },
     { label: "図をPDFで保存…", run: () => void exportPlot(c, "pdf") },
     { label: "図をSVGで保存…", run: () => void exportPlot(c, "svg") },
     { label: "プロットを複製", run: () => duplicatePlot(c) },
@@ -2840,11 +2842,15 @@ async function exportStatistics(id?: string) {
   });
 }
 async function copyPlot(c: WorksheetPlot) {
-  const stage = document.querySelector<HTMLElement>(`[data-stage="${c.id}"]`);
-  if (!stage) return;
+  const targets = selectedCards.has(c.id) ? selectedPlots() : [c];
   try {
-    await copyPlotToClipboard(stage);
-    message("プロットをクリップボードにコピーしました");
+    const stages = targets.map((plot) => {
+      const stage = document.querySelector<HTMLElement>(`[data-stage="${plot.id}"]`);
+      if (!stage || stage.classList.contains("invalid")) throw new Error("プロットの計算完了後にコピーしてください");
+      return stage;
+    });
+    await copyPlotToClipboard(stages);
+    message(`${targets.length > 1 ? `${targets.length}プロットをまとめて` : "プロットを"}クリップボードにコピーしました`);
   } catch (error) {
     message(error instanceof Error ? error.message : String(error), true);
   }
@@ -3250,7 +3256,7 @@ function wire() {
     changed(false);
     message(`${targets.length}個の項目を${rows}行 × ${columns}列のグリッドに配置しました。`);
   });
-  on("zoom-out", () => { remember(); sheet().zoom = Math.max(0.5, +((sheet().zoom ?? 1) - 0.1).toFixed(2)); render(); });
+  on("zoom-out", () => { remember(); sheet().zoom = Math.max(0.1, +((sheet().zoom ?? 1) - 0.1).toFixed(2)); render(); });
   on("zoom-in", () => { remember(); sheet().zoom = Math.min(2, +((sheet().zoom ?? 1) + 0.1).toFixed(2)); render(); });
   on("zoom-reset", () => { remember(); sheet().zoom = 1; render(); });
   const zoomToItems = (selectedOnly: boolean) => {
@@ -3261,7 +3267,7 @@ function wire() {
     const top = Math.max(0, Math.min(...items.map((item) => item.top)) - 24);
     const right = Math.max(...items.map((item) => item.left + item.width)) + 24;
     const bottom = Math.max(...items.map((item) => item.top + item.height)) + 24;
-    const scale = Math.max(.5, Math.min(2, (viewport.clientWidth - 32) / (right - left), (viewport.clientHeight - 32) / (bottom - top)));
+    const scale = Math.max(.1, Math.min(2, (viewport.clientWidth - 32) / (right - left), (viewport.clientHeight - 32) / (bottom - top)));
     sheet().zoom = Math.round(scale * 100) / 100;
     render();
     requestAnimationFrame(() => {
@@ -3579,7 +3585,6 @@ function wire() {
         selectedPlots().length > 1 ? `${selectedPlots().length}プロットを選択中` : "プロット",
         [
           ...plotSettingsActions(),
-          { label: "プロット表示設定…", run: () => plotOptions(plot) },
           plotDeleteAction(plot),
         ],
       );
@@ -5167,7 +5172,15 @@ function batchGates() {
 }
 document.addEventListener("keydown", (e) => {
   if (document.querySelector("dialog[open]")) return;
-  const editing = (e.target as Element).matches("input:not([type=checkbox]),textarea,select");
+  const editing = !!(e.target as Element).closest('input:not([type=checkbox]),textarea,select,[contenteditable]:not([contenteditable="false"])');
+  if (!editing && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && !window.getSelection()?.toString()) {
+    const target = selectedPlots()[0] ?? card();
+    if (target) {
+      e.preventDefault();
+      if (!e.repeat) void copyPlot(target);
+      return;
+    }
+  }
   if ((e.ctrlKey || e.metaKey) && e.key === "s") {
     e.preventDefault();
     void saveProject();
