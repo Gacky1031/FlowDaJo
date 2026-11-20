@@ -1,4 +1,5 @@
 import type { WorksheetData, WorksheetPlot } from "./types";
+import { cardTitle } from "./card-title";
 
 type Tick = { value: number; label: string; major?: boolean };
 type Density = {
@@ -438,14 +439,35 @@ export function drawPlot(
     xLabel.style.width = `${g.right - g.left}px`;
   }
 
-  if (style?.showPlotTitle === false) return;
+  if (style?.showPlotTitle === false) {
+    canvas.removeAttribute("title");
+    canvas.removeAttribute("aria-label");
+    return;
+  }
   ctx.fillStyle = "#3e494f";
-  ctx.font = "10px Segoe UI, Arial, sans-serif";
+  ctx.font = "600 11px Segoe UI, Arial, sans-serif";
   ctx.textAlign = "left";
-  const excluded = d.excluded ?? 0;
-  const shown = finite(d.shown) ? d.shown : d.total;
-  const sampled =
-    shown < d.total - excluded ? ` · ${shown.toLocaleString()} plotted` : "";
-  const note = `N=${d.total.toLocaleString()}${sampled}${excluded ? ` · ${excluded.toLocaleString()} excluded` : ""}`;
-  ctx.fillText(note, g.left, 12);
+  const population = style?.population.at(-1) ?? "All events";
+  const title = cardTitle(d.sampleName, population, style?.titleMode);
+  canvas.title = title.text;
+  canvas.setAttribute("aria-label", title.text);
+  const maxWidth = g.w - g.left - 8;
+  const shorten = (text: string, width: number) => {
+    if (ctx.measureText(text).width <= width) return text;
+    if (ctx.measureText("…").width > width) return "";
+    const chars = Array.from(text);
+    let low = 0, high = chars.length - 1;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (ctx.measureText(`${chars.slice(0, mid).join("")}…`).width <= width) low = mid;
+      else high = mid - 1;
+    }
+    return `${chars.slice(0, low).join("")}…`;
+  };
+  const sampleWidth = maxWidth - ctx.measureText(` · ${title.population}`).width;
+  const prefix = title.sample && shorten(title.sample, sampleWidth);
+  const visible = prefix ? `${prefix} · ${title.population}` : shorten(title.population, maxWidth);
+  if (visible) {
+    ctx.fillText(visible, g.left, 12);
+  }
 }

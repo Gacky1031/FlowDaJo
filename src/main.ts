@@ -59,6 +59,7 @@ import {
 } from "./axis-ui";
 import { contextMenu, closeMenu, type MenuAction } from "./context-menu";
 import { editPlotOptions } from "./plot-options";
+import { cardTitle, populationTitle, titleModeControl } from "./card-title";
 import { copyPlotToClipboard } from "./plot-clipboard";
 import { histogramAxisLabel, histogramSources, histogramExpansionOwner, expandHistogram, mergeHistograms } from "./histogram";
 import { editHistogramComparison } from "./histogram-ui";
@@ -802,11 +803,21 @@ function printableWidgetSampleId(widget: WorksheetWidget) {
   if (isStatisticsWidget(widget)) return statisticsWidgetSampleId(widget);
   return compensationWidgetSample(widget)?.id ?? sampleId;
 }
+function statisticsWidgetRows(widget: StatisticsWidget, targetSampleId: string) {
+  const hidden = new Set(widget.hiddenPopulationPaths ?? []);
+  return (data.stats[targetSampleId] ?? []).filter((row) =>
+    !hidden.has(JSON.stringify(row.id === "root" ? [] : pathFor(project, row.id, targetSampleId))));
+}
+function statisticsWidgetTitle(widget: StatisticsWidget, targetSampleId: string) {
+  const paths = statisticsWidgetRows(widget, targetSampleId).map((row) => pathFor(project, row.id, targetSampleId));
+  return cardTitle(sample(targetSampleId)?.name, populationTitle(paths), widget.titleMode);
+}
+function statisticsTitleContent(title: ReturnType<typeof cardTitle>) {
+  return `${title.sample ? `<span class="statistics-title-sample">${esc(title.sample)} · </span>` : ""}<span class="statistics-title-population">${esc(title.population)}</span>`;
+}
 function statisticsWidgetContents(widget: StatisticsWidget) {
   const targetSampleId = statisticsWidgetSampleId(widget);
-  const hidden = new Set(widget.hiddenPopulationPaths ?? []);
-  const stats = (data.stats[targetSampleId] ?? []).filter((row) =>
-    !hidden.has(JSON.stringify(row.id === "root" ? [] : pathFor(project, row.id, targetSampleId))));
+  const stats = statisticsWidgetRows(widget, targetSampleId);
   const lineageFor = (gate: Gate | undefined) => {
     const lineage: Gate[] = [];
     const visited = new Set<string>();
@@ -908,11 +919,11 @@ function compensationWidget(widget: CompensationWidget) {
 }
 function statisticsWidget(widget: StatisticsWidget) {
   const targetSampleId = statisticsWidgetSampleId(widget);
-  const sampleLabel = sample(targetSampleId)?.name ?? "選択サンプル";
+  const title = statisticsWidgetTitle(widget, targetSampleId);
   const sampleControl = worksheetMode() === "normal"
     ? `<label class="statistics-widget-sample-control"><span>Sample</span><select data-statistics-sample="${esc(widget.id)}" aria-label="統計ウィジェットのサンプル" ${project.samples.length ? "" : "disabled"}>${selectOptions(project.samples.map((item) => ({ value: item.id, label: item.name })), targetSampleId)}</select></label>`
-    : `<span class="widget-sample" data-global-statistics-sample="${esc(widget.id)}">Global · ${esc(sampleLabel)}</span>`;
-  return `<section class="statistics statistics-widget ${pending ? "stale" : ""} ${selectedWidgets.has(widget.id) ? "selected-widget" : ""}" data-statistics-widget="${esc(widget.id)}" style="left:${widget.left}px;top:${widget.top}px;width:${widget.width}px;height:${widget.height}px"><header class="statistics-widget-head" data-move="widget:${esc(widget.id)}"><label class="plot-select" title="一括操作の対象"><input type="checkbox" data-select-widget="${esc(widget.id)}" ${selectedWidgets.has(widget.id) ? "checked" : ""} aria-label="ウィジェットを一括操作の対象にする"></label><span class="grip">⠿</span><strong>Population statistics</strong>${sampleControl}<button type="button" data-statistics-options="${esc(widget.id)}" title="表示項目を設定" aria-label="統計ウィジェットの表示項目を設定">⚙</button><button type="button" data-remove-widget="${esc(widget.id)}" title="統計ウィジェットを削除" aria-label="統計ウィジェットを削除">×</button></header><div class="statistics-widget-content" data-statistics-widget-body="${esc(widget.id)}">${statisticsWidgetContents(widget)}</div><div class="resize-grip" data-resize="widget:${esc(widget.id)}" title="統計ウィジェットのサイズを変更">◢</div></section>`;
+    : "";
+  return `<section class="statistics statistics-widget ${pending ? "stale" : ""} ${selectedWidgets.has(widget.id) ? "selected-widget" : ""}" data-statistics-widget="${esc(widget.id)}" style="left:${widget.left}px;top:${widget.top}px;width:${widget.width}px;height:${widget.height}px"><header class="statistics-widget-head" data-move="widget:${esc(widget.id)}"><label class="plot-select" title="一括操作の対象"><input type="checkbox" data-select-widget="${esc(widget.id)}" ${selectedWidgets.has(widget.id) ? "checked" : ""} aria-label="ウィジェットを一括操作の対象にする"></label><span class="grip">⠿</span><strong data-statistics-title="${esc(widget.id)}" title="${esc(title.text)}">${statisticsTitleContent(title)}</strong>${sampleControl}<button type="button" data-statistics-options="${esc(widget.id)}" title="表示項目を設定" aria-label="統計ウィジェットの表示項目を設定">⚙</button><button type="button" data-remove-widget="${esc(widget.id)}" title="統計ウィジェットを削除" aria-label="統計ウィジェットを削除">×</button></header><div class="statistics-widget-content" data-statistics-widget-body="${esc(widget.id)}">${statisticsWidgetContents(widget)}</div><div class="resize-grip" data-resize="widget:${esc(widget.id)}" title="統計ウィジェットのサイズを変更">◢</div></section>`;
 }
 function editStatisticsWidget(widget: StatisticsWidget) {
   const dialog = document.createElement("dialog");
@@ -931,6 +942,7 @@ function editStatisticsWidget(widget: StatisticsWidget) {
   const hidden = new Set(widget.hiddenPopulationPaths ?? []);
   dialog.innerHTML = `<form><div class="axis-dialog-heading"><h2>統計ウィジェットの表示項目</h2><button type="button" data-close aria-label="閉じる">×</button></div><p class="hint">表示する集団と統計列を選択します。初期状態では全集団を表示します。</p><fieldset><legend>表示する細胞集団</legend><div class="statistics-population-actions"><button type="button" data-populations-all>すべて表示</button><button type="button" data-populations-none>すべて非表示</button></div><div class="gate-display-list statistics-population-list">${[...populationChoices].map(([key, label]) => `<label><input type="checkbox" name="visiblePopulationPath" value="${esc(key)}" ${hidden.has(key) ? "" : "checked"}><span>${esc(label)}</span></label>`).join("")}</div></fieldset><fieldset><legend>基本統計</legend><div class="statistics-field-options"><label class="check"><input name="showEvents" type="checkbox" ${widget.showEvents !== false ? "checked" : ""}> Events</label><label class="check"><input name="showPercentParent" type="checkbox" ${widget.showPercentParent !== false ? "checked" : ""}> % Parent</label><label class="check"><input name="showPercentTotal" type="checkbox" ${widget.showPercentTotal !== false ? "checked" : ""}> % Total</label></div></fieldset><fieldset><legend>Median fluorescence intensity (MFI)</legend><div class="gate-display-list">${channels.map((channel) => `<label><input type="checkbox" name="mfiChannel" value="${esc(channel)}" ${selected.has(channel) ? "checked" : ""}><span></span><span>${esc(channel)}</span></label>`).join("")}</div></fieldset><div class="axis-dialog-actions"><button type="button" data-cancel>キャンセル</button><button type="submit" class="primary">適用</button></div></form>`;
   const fontSizeField = document.createElement("fieldset");
+  dialog.querySelector(".axis-dialog-heading")!.insertAdjacentHTML("afterend", titleModeControl(widget.titleMode));
   fontSizeField.innerHTML = `<legend>文字サイズ（pt）</legend><div class="statistics-font-size-control"><input type="range" name="fontSizeRange" min="6" max="18" step="0.5" value="${fontSizePt}" aria-label="統計ウィジェットの文字サイズ"><input type="number" name="fontSizePt" min="6" max="18" step="0.5" value="${fontSizePt}" aria-label="文字サイズ（ポイント）"><span>pt</span></div><p class="hint">画面表示と印刷に反映します。行数が多い場合はウィジェットを広げるか、表示する集団を絞ってください。</p>`;
   dialog.querySelectorAll("fieldset")[1]?.after(fontSizeField);
   document.body.append(dialog);
@@ -951,6 +963,7 @@ function editStatisticsWidget(widget: StatisticsWidget) {
     const form = new FormData(event.currentTarget as HTMLFormElement);
     remember();
     widget.showEvents = form.has("showEvents");
+    widget.titleMode = form.get("titleMode") === "population" ? "population" : "sample-population";
     widget.showPercentParent = form.has("showPercentParent");
     widget.showPercentTotal = form.has("showPercentTotal");
     widget.fontSizePt = Math.max(6, Math.min(18, Number(form.get("fontSizePt")) || 9));
@@ -1267,7 +1280,13 @@ function paint() {
     row.classList.toggle("selected", row.dataset.sample === sampleId && row.dataset.pop === project.selectedGate);
   });
   document.querySelectorAll<HTMLElement>("[data-statistics-widget-body]").forEach((body) => { const widget = sheet().widgets?.find((item) => item.id === body.dataset.statisticsWidgetBody); if (widget && isStatisticsWidget(widget)) body.innerHTML = statisticsWidgetContents(widget); });
-  document.querySelectorAll<HTMLElement>("[data-global-statistics-sample]").forEach((label) => { label.textContent = `Global · ${sample()?.name ?? "選択サンプル"}`; });
+  document.querySelectorAll<HTMLElement>("[data-statistics-title]").forEach((label) => {
+    const widget = sheet().widgets?.find((item) => item.id === label.dataset.statisticsTitle);
+    if (!widget || !isStatisticsWidget(widget)) return;
+    const title = statisticsWidgetTitle(widget, statisticsWidgetSampleId(widget));
+    label.title = title.text;
+    label.innerHTML = statisticsTitleContent(title);
+  });
   for (const c of sheet().plots) {
     const stage = document.querySelector<HTMLElement>(`[data-stage="${c.id}"]`);
     if (!stage || !stage.clientWidth) continue;
@@ -4543,7 +4562,10 @@ function reportOptionsDialog(): Promise<{ plots: boolean } | null> {
 }
 type PdfOptions = { plots: boolean };
 type PreparedPdf = { previewId: string; path: string; result: { outside?: number; pages?: number; missingPopulations?: { sample: string; population: string }[] } };
-function exactPdfPreviewDialog(prepared: PreparedPdf, worksheet: boolean): Promise<boolean> {
+function printFontControl(autoFitFonts: boolean) {
+  return `<label class="check"><input type="checkbox" data-preview-auto-font ${autoFitFonts ? "checked" : ""}> 印刷枠に合わせてフォントを自動調整</label>`;
+}
+function exactPdfPreviewDialog(prepared: PreparedPdf, worksheet: boolean, autoFitFonts: boolean): Promise<"save" | "cancel" | "regenerate"> {
   const dialog = document.createElement("dialog");
   dialog.className = "print-preview-dialog exact-pdf-dialog";
   dialog.setAttribute("aria-label", "生成済みPDFの印刷プレビュー");
@@ -4555,14 +4577,15 @@ function exactPdfPreviewDialog(prepared: PreparedPdf, worksheet: boolean): Promi
     missing.length ? `分画なし ${missing.length}件: ${missing.slice(0, 3).map((item) => `${item.sample} / ${item.population}`).join("、")}` : "",
   ].filter(Boolean).join(" · ");
   const url = convertFileSrc(prepared.path);
-  dialog.innerHTML = `<div class="print-preview-heading"><div><h2>印刷プレビュー</h2><p class="hint">${worksheet ? "ワークシート" : "全サンプル report"} · ${esc(notice)}</p></div><button type="button" data-preview-close aria-label="閉じる">×</button></div><iframe class="exact-pdf-frame" src="${esc(url)}" title="保存するPDFの実際の内容"></iframe><p class="print-preview-note">ここに表示している生成済みPDFと同じ内容を保存します。ページ移動・拡大縮小はPDFビューア内で操作できます。</p><div class="axis-dialog-actions"><button type="button" data-preview-cancel>キャンセル</button><button type="button" class="primary" data-preview-save>このPDFを保存…</button></div>`;
+  dialog.innerHTML = `<div class="print-preview-heading"><div><h2>印刷プレビュー</h2><p class="hint">${worksheet ? "ワークシート" : "全サンプル report"} · ${esc(notice)}</p></div><button type="button" data-preview-close aria-label="閉じる">×</button></div><div class="print-preview-toolbar">${printFontControl(autoFitFonts)}</div><iframe class="exact-pdf-frame" src="${esc(url)}" title="保存するPDFの実際の内容"></iframe><p class="print-preview-note">ここに表示している生成済みPDFと同じ内容を保存します。ページ移動・拡大縮小はPDFビューア内で操作できます。</p><div class="axis-dialog-actions"><button type="button" data-preview-cancel>キャンセル</button><button type="button" class="primary" data-preview-save>このPDFを保存…</button></div>`;
   document.body.append(dialog);
   return new Promise((resolve) => {
-    const finish = (accepted: boolean) => { if (dialog.open) dialog.close(); dialog.remove(); resolve(accepted); };
-    dialog.querySelector<HTMLButtonElement>("[data-preview-close]")!.onclick = () => finish(false);
-    dialog.querySelector<HTMLButtonElement>("[data-preview-cancel]")!.onclick = () => finish(false);
-    dialog.querySelector<HTMLButtonElement>("[data-preview-save]")!.onclick = () => finish(true);
-    dialog.addEventListener("cancel", (event) => { event.preventDefault(); finish(false); });
+    const finish = (action: "save" | "cancel" | "regenerate") => { if (dialog.open) dialog.close(); dialog.remove(); resolve(action); };
+    dialog.querySelector<HTMLButtonElement>("[data-preview-close]")!.onclick = () => finish("cancel");
+    dialog.querySelector<HTMLButtonElement>("[data-preview-cancel]")!.onclick = () => finish("cancel");
+    dialog.querySelector<HTMLButtonElement>("[data-preview-save]")!.onclick = () => finish("save");
+    dialog.querySelector<HTMLInputElement>("[data-preview-auto-font]")!.onchange = () => finish("regenerate");
+    dialog.addEventListener("cancel", (event) => { event.preventDefault(); finish("cancel"); });
     dialog.showModal();
   });
 }
@@ -4580,7 +4603,7 @@ type PreviewElement = {
   sourceWidgetId?: string;
   missingPopulationPath?: string;
 };
-function printPreviewDialog(worksheet: boolean, options: PdfOptions): Promise<boolean> {
+function printPreviewDialog(worksheet: boolean, options: PdfOptions): Promise<boolean | null> {
   const printPages = sheet().printPages?.length
     ? sheet().printPages!
     : [{ id: "default", left: 0, top: 0, orientation: "landscape" as const, scale: 1 }];
@@ -4648,10 +4671,10 @@ function printPreviewDialog(worksheet: boolean, options: PdfOptions): Promise<bo
   const dialog = document.createElement("dialog");
   dialog.className = "print-preview-dialog";
   dialog.setAttribute("aria-label", worksheet ? "ワークシート印刷プレビュー" : "全サンプル印刷プレビュー");
-  dialog.innerHTML = `<div class="print-preview-heading"><div><h2>印刷プレビュー</h2><p class="hint">${worksheet ? esc(sheet().name) : `${project.samples.length}サンプル · ${esc(sheet().name)}`} · 用紙内に入るワークシート項目を表示しています</p></div><button type="button" data-preview-close aria-label="閉じる">×</button></div><div class="print-preview-toolbar"><button type="button" data-preview-prev>← 前</button><strong data-preview-page-count></strong><button type="button" data-preview-next>次 →</button><span class="spacer"></span><span data-preview-orientation></span></div><div class="print-preview-scroll"><div class="print-preview-holder"><div class="print-preview-paper"></div></div></div><p class="print-preview-note">この画面は配置と表示項目の確認用です。プロットと統計値はPDF生成時にRで再計算するため、実PDFと描画細部が異なることがあります。印刷枠外の項目はPDFに含まれません.${missingPopulationCount ? ` 分画なし: ${missingPopulationCount}件。該当カードに要求した分画名を表示しています。` : ""}</p><div class="axis-dialog-actions"><button type="button" data-preview-cancel>キャンセル</button><button type="button" class="primary" data-preview-save>PDFを保存…</button></div>`;
+  dialog.innerHTML = `<div class="print-preview-heading"><div><h2>印刷プレビュー</h2><p class="hint">${worksheet ? esc(sheet().name) : `${project.samples.length}サンプル · ${esc(sheet().name)}`} · 用紙内に入るワークシート項目を表示しています</p></div><button type="button" data-preview-close aria-label="閉じる">×</button></div><div class="print-preview-toolbar"><button type="button" data-preview-prev>← 前</button><strong data-preview-page-count></strong><button type="button" data-preview-next>次 →</button><span class="spacer"></span><span data-preview-orientation></span></div><div class="print-preview-toolbar">${printFontControl(false)}</div><div class="print-preview-scroll"><div class="print-preview-holder"><div class="print-preview-paper"></div></div></div><p class="print-preview-note">この画面は配置と表示項目の確認用です。プロットと統計値はPDF生成時にRで再計算するため、実PDFと描画細部が異なることがあります。印刷枠外の項目はPDFに含まれません.${missingPopulationCount ? ` 分画なし: ${missingPopulationCount}件。該当カードに要求した分画名を表示しています。` : ""}</p><div class="axis-dialog-actions"><button type="button" data-preview-cancel>キャンセル</button><button type="button" class="primary" data-preview-save>PDFを保存…</button></div>`;
   document.body.append(dialog);
-  let resolvePreview!: (result: boolean) => void;
-  const previewResult = new Promise<boolean>((resolve) => { resolvePreview = resolve; });
+  let resolvePreview!: (result: boolean | null) => void;
+  const previewResult = new Promise<boolean | null>((resolve) => { resolvePreview = resolve; });
   let pageIndex = 0;
   const paper = dialog.querySelector<HTMLElement>(".print-preview-paper")!;
   const count = dialog.querySelector<HTMLElement>("[data-preview-page-count]")!;
@@ -4719,7 +4742,8 @@ function printPreviewDialog(worksheet: boolean, options: PdfOptions): Promise<bo
         const content = stats.length
           ? `<div class="preview-statistics-table" style="font-size:${fontSizePt}pt"><div class="preview-statistics-row preview-statistics-head"><span>Population</span>${columns.map((column) => `<span>${esc(column)}</span>`).join("")}</div>${rows || '<div class="preview-unavailable">表示する集団はありません</div>'}</div>`
           : '<div class="preview-unavailable">このサンプルの集計値は画面上で未計算です。PDF生成時に再計算します。</div>';
-        return `<section class="preview-statistics" style="left:${left}px;top:${top}px;width:${width}px;height:${height}px"><strong>${esc(item.title)} · ${esc(item.detail)}</strong>${content}</section>`;
+        const title = statsWidget ? statisticsWidgetTitle(statsWidget, item.sampleId).text : item.title;
+        return `<section class="preview-statistics" style="left:${left}px;top:${top}px;width:${width}px;height:${height}px"><strong title="${esc(title)}">${esc(title)}</strong>${content}</section>`;
       }
       if (item.kind === "compensation") {
         const widget = widgets.find((candidate) => candidate.id === item.sourceWidgetId);
@@ -4744,7 +4768,8 @@ function printPreviewDialog(worksheet: boolean, options: PdfOptions): Promise<bo
         : null;
       let image = "";
       try { if (source && source.width && source.height) image = source.toDataURL("image/png"); } catch { /* Use the axis-only preview when the chart is not rasterized yet. */ }
-      return `<section class="preview-plot" style="left:${left}px;top:${top}px;width:${width}px;height:${height}px"><strong>${esc(item.title)}</strong><small>${esc(item.detail)}</small>${image ? `<img alt="" src="${image}">` : '<div class="preview-plot-area"><span></span></div>'}</section>`;
+      const title = plot ? cardTitle(sample(item.sampleId)?.name, plot.population.at(-1) ?? "All events", plot.titleMode).text : item.title;
+      return `<section class="preview-plot" style="left:${left}px;top:${top}px;width:${width}px;height:${height}px">${plot?.showPlotTitle !== false && !image ? `<strong title="${esc(title)}">${esc(title)}</strong>` : ""}${image ? `<img alt="" src="${image}">` : '<div class="preview-plot-area"><span></span></div>'}</section>`;
     }).join("");
     paper.style.width = `${pageWidth}px`;
     paper.style.height = `${pageHeight}px`;
@@ -4752,13 +4777,14 @@ function printPreviewDialog(worksheet: boolean, options: PdfOptions): Promise<bo
     paper.parentElement!.setAttribute("style", `width:${pageWidth * zoom}px;height:${pageHeight * zoom}px`);
     paper.innerHTML = items || '<div class="preview-empty">この印刷枠に入るプロット・統計ウィジェットはありません</div>';
   };
-  const finish = (result: boolean) => { if (dialog.open) dialog.close(); dialog.remove(); resolvePreview(result); };
-  dialog.querySelector<HTMLButtonElement>("[data-preview-close]")!.onclick = () => finish(false);
-  dialog.querySelector<HTMLButtonElement>("[data-preview-cancel]")!.onclick = () => finish(false);
+  const finish = (result: boolean | null) => { if (dialog.open) dialog.close(); dialog.remove(); resolvePreview(result); };
+  dialog.querySelector<HTMLButtonElement>("[data-preview-close]")!.onclick = () => finish(null);
+  dialog.querySelector<HTMLButtonElement>("[data-preview-cancel]")!.onclick = () => finish(null);
   dialog.querySelector<HTMLButtonElement>("[data-preview-prev]")!.onclick = () => { pageIndex = Math.max(0, pageIndex - 1); renderPage(); };
   dialog.querySelector<HTMLButtonElement>("[data-preview-next]")!.onclick = () => { pageIndex = Math.min(pages.length - 1, pageIndex + 1); renderPage(); };
-  dialog.querySelector<HTMLButtonElement>("[data-preview-save]")!.onclick = () => finish(true);
-  dialog.addEventListener("cancel", (event) => { event.preventDefault(); finish(false); });
+  dialog.querySelector<HTMLButtonElement>("[data-preview-save]")!.onclick = () =>
+    finish(dialog.querySelector<HTMLInputElement>("[data-preview-auto-font]")!.checked);
+  dialog.addEventListener("cancel", (event) => { event.preventDefault(); finish(null); });
   renderPage();
   dialog.showModal();
   return previewResult;
@@ -4822,10 +4848,20 @@ async function exportPdf(worksheet: boolean) {
     let result: PreparedPdf["result"];
     let path: string | null;
     if (isTauri() && !testBridge) {
-      let prepared: PreparedPdf | undefined = await invoke<PreparedPdf>("prepare_pdf_preview", { payload });
+      let autoFitFonts = false;
+      let prepared: PreparedPdf | undefined;
       try {
-        message("生成済みPDFを確認中…");
-        if (!(await exactPdfPreviewDialog(prepared, worksheet))) { message("PDF出力をキャンセルしました。"); return; }
+        for (;;) {
+          message("PDFを生成中…");
+          prepared = await invoke<PreparedPdf>("prepare_pdf_preview", { payload: { ...payload, autoFitFonts } });
+          message("生成済みPDFを確認中…");
+          const action = await exactPdfPreviewDialog(prepared, worksheet, autoFitFonts);
+          if (action === "save") break;
+          if (action === "cancel") { message("PDF出力をキャンセルしました。"); return; }
+          await invoke("release_pdf_preview", { previewId: prepared.previewId });
+          prepared = undefined;
+          autoFitFonts = !autoFitFonts;
+        }
         path = await save({
           defaultPath: `${project.name}-${worksheet ? sheet().name : "report"}.pdf`,
           filters: [{ name: "PDF", extensions: ["pdf"] }],
@@ -4837,13 +4873,14 @@ async function exportPdf(worksheet: boolean) {
         if (prepared) await invoke("release_pdf_preview", { previewId: prepared.previewId });
       }
     } else {
-      if (!(await printPreviewDialog(worksheet, options))) { message("PDF出力をキャンセルしました。"); return; }
+      const autoFitFonts = await printPreviewDialog(worksheet, options);
+      if (autoFitFonts === null) { message("PDF出力をキャンセルしました。"); return; }
       path = await save({
         defaultPath: `${project.name}-${worksheet ? sheet().name : "report"}.pdf`,
         filters: [{ name: "PDF", extensions: ["pdf"] }],
       });
       if (!path) { message("PDF出力をキャンセルしました。"); return; }
-      result = await rpc<PreparedPdf["result"]>(payload.action, { ...payload, path });
+      result = await rpc<PreparedPdf["result"]>(payload.action, { ...payload, path, autoFitFonts });
     }
     const missing = result.missingPopulations ?? [];
     const missingText = missing.length

@@ -596,18 +596,24 @@ spaced_ticks <- function(ticks,range,side=1,cex=.72) {
   }
   ticks[valid[chosen]]
 }
-draw_ticks <- function(d,mode,show_x=TRUE,compact=FALSE) {
+draw_ticks <- function(d,mode,show_x=TRUE,compact=FALSE,auto_font=FALSE) {
   cex<-if(compact).58 else .68
-  xt<-spaced_ticks(d$xTicks,unlist(d$xRange),1,cex)
-  yt<-spaced_ticks(d$yTicks,unlist(d$yRange),2,cex)
+  x_cex <- y_cex <- cex
+  if(auto_font) {
+    x_cex <- fit_pdf_font(vapply(d$xTicks,function(t)t$label,""),par("pin")[1]*.35,cex)
+    y_labels <- if(mode %in% c("histogram","cdf")) format(pretty(unlist(d$yRange)),trim=TRUE) else vapply(d$yTicks,function(t)t$label,"")
+    y_cex <- fit_pdf_font(y_labels,par("mai")[2]*.62,cex)
+  }
+  xt<-spaced_ticks(d$xTicks,unlist(d$xRange),1,x_cex)
+  yt<-spaced_ticks(d$yTicks,unlist(d$yRange),2,y_cex)
   if(show_x) {
     minor<-Filter(function(t)!nzchar(t$label),d$xTicks)
     if(length(minor))axis(1,at=vapply(minor,function(t)t$value,0),labels=FALSE,tcl=-.2)
-    axis(1,at=vapply(xt,function(t)t$value,0),labels=vapply(xt,function(t)t$label,""),las=1,cex.axis=cex)
+    axis(1,at=vapply(xt,function(t)t$value,0),labels=vapply(xt,function(t)t$label,""),las=1,cex.axis=x_cex)
   }
   minor_y<-Filter(function(t)!nzchar(t$label),d$yTicks)
   if(length(minor_y))axis(2,at=vapply(minor_y,function(t)t$value,0),labels=FALSE,tcl=-.2)
-  if(!mode %in% c("histogram","cdf")) axis(2,at=vapply(yt,function(t)t$value,0),labels=vapply(yt,function(t)t$label,""),las=1,cex.axis=cex) else axis(2,las=1,cex.axis=cex)
+  if(!mode %in% c("histogram","cdf")) axis(2,at=vapply(yt,function(t)t$value,0),labels=vapply(yt,function(t)t$label,""),las=1,cex.axis=y_cex) else axis(2,las=1,cex.axis=y_cex)
 }
 heat_colors <- function(values, points=FALSE) {
   good<-sort(values[is.finite(values)]);if(!length(good))return(rep("white",length(values)))
@@ -642,16 +648,19 @@ histogram_legend_lines <- function(d,compact) {
   if(!identical(d$mode,"histogram") || length(d$histogramSeries %||% list())<2) return(0)
   length(d$histogramSeries)*(if(compact).65 else .75)+.3
 }
-draw_histogram_legend <- function(d,compact=FALSE) {
+draw_histogram_legend <- function(d,compact=FALSE,auto_font=FALSE) {
   series <- d$histogramSeries %||% list()
   if(identical(d$mode,"histogram") && length(series)>1) {
     labels <- vapply(series,function(source)paste0(if(isTRUE(source$control))"[Control] "else"",if(!is.null(source$error))"[Unavailable] "else"",
       source$sampleName," | ",paste(c("All events",unlist(source$population)),collapse=" / ")," · N=",format(source$total,big.mark=",",scientific=FALSE)),"")
-    labels <- vapply(labels,function(label)fit_pdf_text(label,max(.2,par("pin")[1]-.3),if(compact).51 else .62),"")
+    width <- par("pin")[1]*.84
+    cex <- if(compact).51 else .62
+    if(auto_font) cex <- fit_pdf_font(labels,width,cex)
+    labels <- vapply(labels,fit_pdf_text,"",width=width,cex=cex,units="inches")
     usr <- par("usr")
     above <- grconvertY(grconvertY(usr[4],from="user",to="inches")+histogram_legend_lines(d,compact)*par("csi")*par("mex"),from="inches",to="user")
     legend(usr[1],above,legend=labels,col=vapply(series,function(source)source$color %||% d$color,""),lwd=1.4,
-      cex=if(compact).51 else .62,bty="n",xpd=NA,x.intersp=.6,y.intersp=1.1)
+      cex=cex,bty="n",xpd=NA,x.intersp=.6,y.intersp=1.1)
   }
 }
 # Worksheet coordinates are CSS pixels, whereas a PDF figure is measured in
@@ -672,17 +681,27 @@ worksheet_card_layout <- function(card,d,figure_size=par("fin")) {
   list(scale=min(figure_size/c(stage_width,stage_height))*96,
     mai=mai)
 }
-draw_worksheet_card <- function(card,d,project,statistics=list(),sample_info=NULL) {
+draw_worksheet_card <- function(card,d,project,statistics=list(),sample_info=NULL,auto_font=FALSE) {
   saved <- par(c("ps","mex","mgp","tcl","lwd","mai"))
   on.exit(par(saved),add=TRUE)
   layout <- worksheet_card_layout(card,d)
   par(ps=12*layout$scale,mex=layout$scale,mgp=c(3,.65,0),tcl=-.25,
     lwd=layout$scale,mai=layout$mai)
-  draw_card(card,d,TRUE,sample_info,worksheet_layout=TRUE)
-  draw_child_gates(card,d,project,statistics)
+  draw_card(card,d,TRUE,sample_info,worksheet_layout=TRUE,auto_font=auto_font)
+  draw_child_gates(card,d,project,statistics,auto_font)
 }
 
-draw_card <- function(card,d,compact=FALSE,sample_info=NULL,worksheet_layout=FALSE) {
+card_title <- function(sample,population,mode=NULL) {
+  if(identical(mode,"population") || is.null(sample)) sample <- ""
+  list(sample=sample,population=population)
+}
+plot_title <- function(card,d) {
+  population <- tail(unlist(card$population,use.names=FALSE),1)
+  if(!length(population)) population <- "All events"
+  card_title(d$sampleName,population,card$titleMode)
+}
+
+draw_card <- function(card,d,compact=FALSE,sample_info=NULL,worksheet_layout=FALSE,auto_font=FALSE) {
   mode<-d$mode;hist_label<-switch(d$histogramNormalize,count="Count",percent="% of events",max="% Max",mode="Normalized to Mode",modal="Normalized to Mode","Count")
   legend_lines <- histogram_legend_lines(d,compact)
   if(!worksheet_layout) {
@@ -712,22 +731,24 @@ draw_card <- function(card,d,compact=FALSE,sample_info=NULL,worksheet_layout=FAL
   if(mode %in% c("contour","density","zebra") && isTRUE(d$showOutliers) && length(den$levels) && length(xs)) {
     keep<-is.finite(pd)&pd<min(unlist(den$levels));if(any(keep))points(xs[keep],ys[keep],pch=16,cex=d$dotSize/5,col=adjustcolor(col,alpha.f=alpha))
   }
-  if(!isFALSE(card$showTicks))draw_ticks(d,mode,!isFALSE(card$showXAxis),compact)
-  if(!isFALSE(card$showXAxis) && !isFALSE(card$showXTitle))mtext(print_channel_label(sample_info,card$x$channel),side=1,line=if(compact)2.1 else 2.6,cex=if(compact).56 else .68)
-  if(!isFALSE(card$showYTitle))mtext(if(mode=="histogram")hist_label else if(mode=="cdf")"Cumulative %" else print_channel_label(sample_info,card$y$channel),side=2,line=if(compact)2.35 else 2.9,cex=if(compact).56 else .68)
-  if(!isFALSE(card$showXAxis))box(bty="l") else segments(unlist(d$xRange)[1],unlist(d$yRange)[1],unlist(d$xRange)[1],unlist(d$yRange)[2])
-  if(isFALSE(card$showPlotTitle)) {
-  } else if(compact) {
-    mtext(substr(paste(d$sampleName,if(!isFALSE(card$showGateNames))paste(unlist(card$population),collapse=" / ")else""),1,48),side=3,line=.5+legend_lines,cex=.55,font=2)
-  } else {
-    mtext(substr(d$sampleName,1,45),side=3,line=2.3+legend_lines,cex=.8,font=2)
-    if(!isFALSE(card$showGateNames))mtext(substr(paste(c("All events",unlist(card$population)),collapse=" / "),1,55),side=3,line=1.2+legend_lines,cex=.7)
-    mtext(sprintf("N = %s%s",format(d$total,big.mark=","),if(d$excluded)sprintf(" | %s outside transform",format(d$excluded,big.mark=","))else""),side=3,line=.15+legend_lines,cex=.6)
+  if(!isFALSE(card$showTicks))draw_ticks(d,mode,!isFALSE(card$showXAxis),compact,auto_font)
+  if(!isFALSE(card$showXAxis) && !isFALSE(card$showXTitle)) {
+    label <- print_channel_label(sample_info,card$x$channel)
+    draw_fitted_margin_text(label,1,if(compact)2.1 else 2.6,if(compact).56 else .68,auto_font)
   }
-  draw_histogram_legend(d,compact)
+  if(!isFALSE(card$showYTitle)) {
+    label <- if(mode=="histogram")hist_label else if(mode=="cdf")"Cumulative %" else print_channel_label(sample_info,card$y$channel)
+    draw_fitted_margin_text(label,2,if(compact)2.35 else 2.9,if(compact).56 else .68,auto_font)
+  }
+  if(!isFALSE(card$showXAxis))box(bty="l") else segments(unlist(d$xRange)[1],unlist(d$yRange)[1],unlist(d$xRange)[1],unlist(d$yRange)[2])
+  if(!isFALSE(card$showPlotTitle)) {
+    draw_pdf_card_title(plot_title(card,d),(if(compact).5 else 1.2)+legend_lines,
+      if(compact).62 else .8,auto_font)
+  }
+  draw_histogram_legend(d,compact,auto_font)
 }
 
-draw_child_gates <- function(card,d,project,statistics=list()) {
+draw_child_gates <- function(card,d,project,statistics=list(),auto_font=FALSE) {
   show_name <- !isFALSE(card$showGateNames)
   show_pct <- !isFALSE(card$showGatePercentages)
   gate_label <- function(g) { row<-Filter(function(x) identical(x$id,g$id),statistics); pct<-if(length(row)) row[[1]]$percentParent else NULL; paste0(if(show_name) g$name else "",if(show_pct && !is.null(pct)) paste0(if(show_name) " · " else "",sprintf("%.1f%%",pct)) else "") }
@@ -735,11 +756,13 @@ draw_child_gates <- function(card,d,project,statistics=list()) {
   label_col <- function(g) if(isTRUE(card$blackGateLabels)) "#000000" else g$color %||% "#303e48"
   font_size <- suppressWarnings(as.numeric(card$gateLabelFontSizePt %||% 8.25))
   if(length(font_size)!=1L || !is.finite(font_size)) font_size <- 8.25
-  label_cex <- max(6,min(24,font_size))/12
+  requested_cex <- max(6,min(24,font_size))/12
   xr <- unlist(d$xRange); yr <- unlist(d$yRange)
   draw_label <- function(g,x,y,anchor=0) {
     value <- gate_label(g)
     if(!nzchar(value)) return(invisible(NULL))
+    label_cex <- if(auto_font) fit_pdf_font(value,par("pin")[1]*.96,requested_cex) else requested_cex
+    if(auto_font) value <- fit_pdf_text(value,diff(xr)*.96,label_cex)
     position <- card$gateLabelPositions[[g$id]]
     if(!is.null(position) && is.numeric(position$x) && is.numeric(position$y) &&
        length(position$x)==1L && length(position$y)==1L && is.finite(position$x) && is.finite(position$y)) {
@@ -795,10 +818,12 @@ draw_child_gates <- function(card,d,project,statistics=list()) {
   }
 }
 
-draw_missing_population <- function(card) {
+draw_missing_population <- function(card,auto_font=FALSE) {
   plot.new(); plot.window(xlim=c(0,1),ylim=c(0,1),xaxs="i",yaxs="i")
   rect(.03,.04,.97,.96,border="#b75a35",lwd=1.4)
-  title(main=fit_pdf_text(paste(card$x$channel %||% "X", "×", card$y$channel %||% "Y"),.9,.82))
+  if(!isFALSE(card$showPlotTitle)) {
+    draw_pdf_card_title(plot_title(card,list(sampleName=card$reportSampleName)),.3,.68,auto_font)
+  }
   text(.5,.57,"分画なし",col="#a4402a",font=2,cex=1.05)
   text(.5,.44,fit_pdf_text(paste(unlist(card$population %||% list()),collapse=" / "),.82,.72),cex=.72)
 }
@@ -850,15 +875,53 @@ statistics_tree_prefix <- function(index, lineages) {
   },"")
   paste0(pieces,collapse="")
 }
-fit_pdf_text <- function(value,width,cex=.7) {
-  value<-as.character(value %||% "")
-  if(!nzchar(value)||strwidth(value,cex=cex)<=width)return(value)
-  chars<-nchar(value,type="chars")
-  while(chars>1 && strwidth(paste0(substr(value,1,chars),"…"),cex=cex)>width)
-    chars<-chars-1L
-  paste0(substr(value,1,chars),"…")
+fit_pdf_font <- function(values,width,cex,font=1) {
+  if(!length(values)) return(cex)
+  measured <- max(strwidth(values,cex=cex,font=font,units="inches"))
+  if(!is.finite(measured) || measured<=width) return(cex)
+  max(min(cex,5/par("ps")),cex*width/measured)
 }
-draw_statistics_widget <- function(widget, statistics, sample_info, gates=list()) {
+fit_pdf_text <- function(value,width,cex=.7,units="user",font=1) {
+  value<-as.character(value %||% "")
+  measure <- function(text) strwidth(text,cex=cex,units=units,font=font)
+  if(!nzchar(value)||measure(value)<=width) return(value)
+  if(measure("…")>width) return("")
+  first <- 0L; last <- nchar(value,type="chars") - 1L
+  while(first<last) {
+    middle <- ceiling((first+last)/2)
+    if(measure(paste0(substr(value,1,middle),"…"))<=width) first <- middle else last <- middle-1L
+  }
+  paste0(substr(value,1,first),"…")
+}
+draw_fitted_margin_text <- function(label,side,line,cex,auto_font=FALSE,font=1,width=NULL) {
+  if(is.null(width)) width <- par("pin")[if(side %in% c(1,3)) 1 else 2]*.96
+  if(auto_font) cex <- fit_pdf_font(label,width,cex,font)
+  text <- fit_pdf_text(label,width,cex,units="inches",font=font)
+  mtext(text,side=side,line=line,cex=cex,font=font)
+}
+draw_pdf_card_title <- function(title,line,cex,auto_font=FALSE) {
+  width <- par("pin")[1]*.96
+  full_title <- if(nzchar(title$sample)) paste(title$sample,title$population,sep=" · ") else title$population
+  if(auto_font) cex <- fit_pdf_font(full_title,width,cex,font=2)
+  population <- fit_pdf_text(title$population,width,cex,units="inches",font=2)
+  if(nzchar(title$sample) && identical(population,title$population)) {
+    sample_width <- width-strwidth(paste0(" · ",population),cex=cex,units="inches",font=2)
+    prefix <- fit_pdf_text(title$sample,sample_width,cex,units="inches",font=2)
+    if(nzchar(prefix)) population <- paste(prefix,population,sep=" · ")
+  }
+  mtext(population,side=3,line=line,cex=cex,font=2)
+}
+statistics_population_title <- function(lineages) {
+  if(!length(lineages)) return("All events")
+  first <- lineages[[1]]
+  common <- "All events"
+  for(i in seq_along(first)) {
+    if(!all(vapply(lineages,function(path) length(path)>=i && identical(path[[i]]$id,first[[i]]$id),FALSE))) break
+    common <- first[[i]]$name
+  }
+  common
+}
+draw_statistics_widget <- function(widget, statistics, sample_info, gates=list(), auto_font=FALSE) {
   statistics <- visible_widget_statistics(widget,statistics,gates)
   sample_name <- sample_info$name %||% "Selected sample"
   show_events <- !identical(widget$showEvents,FALSE)
@@ -885,28 +948,41 @@ draw_statistics_widget <- function(widget, statistics, sample_info, gates=list()
     if(identical(as.character(row$id),"root")) list() else statistics_gate_lineage(row$id,gates)
   })
   plot.new();plot.window(xlim=c(0,1),ylim=c(0,1),xaxs="i",yaxs="i")
-  title(main=fit_pdf_text(paste("Population statistics |",sample_name),.95,min(1.25,requested_cex)),cex.main=min(1.25,requested_cex))
+  heading <- card_title(sample_name,statistics_population_title(lineages),widget$titleMode)
+  draw_pdf_card_title(heading,.22,min(1.25,requested_cex),auto_font)
   count<-length(columns)
   name_end<-if(count) max(.29,min(.53,.66-.047*count)) else .98
   cell_width<-if(count)(.98-name_end)/count else 0
   right<-if(count) name_end+seq_len(count)*cell_width else numeric()
   header_cex<-min(requested_cex,max(.43,min(.82,.86-.035*count)))
+  if(auto_font && count) {
+    columns <- c(if(show_events) "Events",if(show_parent) "% Parent",if(show_total) "% Total",
+      if(length(mfi_channels))paste("MFI",mfi_channels,sep=" · "))
+    header_cex <- fit_pdf_font(columns,max(0,cell_width-.014)*par("pin")[1],header_cex,font=2)
+  }
   text(.02,.91,"Population",adj=0,font=2,cex=header_cex)
   if(count) for(j in seq_len(count))
-    text(right[j],.91,fit_pdf_text(columns[j],cell_width-.014,header_cex),adj=1,font=2,cex=header_cex)
+    text(right[j],.91,fit_pdf_text(columns[j],cell_width-.014,header_cex,font=2),adj=1,font=2,cex=header_cex)
   segments(.02,.865,.98,.865,col="#ccd8df",lwd=.6)
   if(length(statistics)) {
-    step<-.78/max(length(statistics),4)
+    step<-.75/max(length(statistics),4)
     line_height<-strheight("Ag",cex=1,units="user")
     fit_cex<-if(is.finite(line_height)&&line_height>0) .84*step/line_height else requested_cex
     cex<-min(requested_cex,fit_cex)
+    prefixes <- vapply(seq_along(statistics),statistics_tree_prefix,"",lineages=lineages)
+    values <- lapply(statistics,values_for)
+    if(auto_font) {
+      names <- paste0(prefixes,vapply(statistics,function(row)row$name,""))
+      cex <- fit_pdf_font(names,max(0,name_end-.04)*par("pin")[1],cex)
+      if(count) cex <- fit_pdf_font(unlist(values,use.names=FALSE),max(0,cell_width-.014)*par("pin")[1],cex)
+    }
     for(i in seq_along(statistics)) {
       row<-statistics[[i]]
-      y<-.84-(i-1)*step
-      prefix<-statistics_tree_prefix(i,lineages)
+      y<-.815-(i-1)*step
+      prefix<-prefixes[i]
       name_width<-max(.04,name_end-.04-strwidth(prefix,cex=cex))
       text(.02,y,paste0(prefix,fit_pdf_text(row$name,name_width,cex)),adj=0,cex=cex)
-      vals<-values_for(row)
+      vals<-values[[i]]
       if(length(vals)) for(j in seq_along(vals))
         text(right[j],y,fit_pdf_text(vals[j],cell_width-.014,cex),adj=1,cex=cex)
     }
@@ -951,6 +1027,7 @@ draw_compensation_widget <- function(widget, project, fallback_sample_id) {
 # device size is fixed for a document, so pages are rendered separately and
 # merged by the bundled Rust host when both orientations are present.
 export_print_pages <- function(req,data,cards,widgets) {
+  auto_font <- isTRUE(req$autoFitFonts)
   pages <- req$printPages %||% list(list(left=0,top=0,orientation="landscape"))
   if(!length(pages)) pages <- list(list(left=0,top=0,orientation="landscape"))
   plot_elements <- lapply(cards,function(value)list(kind="plot",value=value))
@@ -1026,8 +1103,8 @@ export_print_pages <- function(req,data,cards,widgets) {
           if(is.null(sid)||identical(sid,"active"))sid <- req$sampleId
           matched_sample <- Filter(function(s)identical(s$id,sid),req$project$samples)
           report_sample <- if(length(matched_sample))matched_sample[[1]] else NULL
-          if(isTRUE(value$reportPopulationMissing)) draw_missing_population(value) else {
-            draw_worksheet_card(value,d,req$project,data$stats[[d$sampleId]] %||% list(),report_sample)
+          if(isTRUE(value$reportPopulationMissing)) draw_missing_population(value,auto_font) else {
+            draw_worksheet_card(value,d,req$project,data$stats[[d$sampleId]] %||% list(),report_sample,auto_font)
           }
         } else if(identical(item$kind,"compensation")) {
           draw_compensation_widget(value,req$project,req$sampleId)
@@ -1036,7 +1113,7 @@ export_print_pages <- function(req,data,cards,widgets) {
           if(is.null(stats_id)||identical(stats_id,"active"))stats_id <- req$sampleId
           matched <- Filter(function(s)identical(s$id,stats_id),req$project$samples)
           sample_info <- if(length(matched))matched[[1]] else list(name="Selected sample",channels=list())
-          draw_statistics_widget(value,data$stats[[stats_id]] %||% list(),sample_info,req$project$gates %||% list())
+          draw_statistics_widget(value,data$stats[[stats_id]] %||% list(),sample_info,req$project$gates %||% list(),auto_font)
         }
         printed <- c(printed,value$id)
       }

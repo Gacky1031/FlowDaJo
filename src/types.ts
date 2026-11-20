@@ -95,6 +95,7 @@ export type PlotMode =
   | "contour"
   | "pseudocolor"
   | "zebra";
+export type CardTitleMode = "sample-population" | "population";
 export interface PlotStyle {
   /** Gate label anchors relative to the plotting area, measured from top-left. */
   gateLabelPositions?: Record<string, { x: number; y: number }>;
@@ -120,8 +121,9 @@ export interface PlotStyle {
   showXAxis?: boolean;
   showXTitle?: boolean;
   showYTitle?: boolean;
-  /** Sample/population/event-count heading above the plotting area. */
+  /** Heading above the plotting area. */
   showPlotTitle?: boolean;
+  titleMode?: CardTitleMode;
   /** Tick marks and tick labels on both axes. */
   showTicks?: boolean;
 }
@@ -157,6 +159,7 @@ export interface StatisticsWidget {
   showPercentTotal?: boolean;
   /** Requested population table text size in points for screen and PDF. */
   fontSizePt?: number;
+  titleMode?: CardTitleMode;
   /** Optional median fluorescence intensity columns, keyed by channel id. */
   mfiChannels?: string[];
   /** JSON-encoded population name paths hidden from this widget. Empty by default. */

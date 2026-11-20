@@ -941,6 +941,19 @@ dialog.axis-dialog {
   touch-action: none;
 }
 .statistics-widget-head strong { font-size: 11px; }
+.statistics-widget-head [data-statistics-title] {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+}
+.statistics-title-sample, .statistics-title-population {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.statistics-title-sample { white-space: pre; }
+.statistics-title-population { flex-shrink: 0; max-width: 100%; }
 .statistics-widget-head .widget-sample {
   margin-left: auto;
   font-size: 10px;
