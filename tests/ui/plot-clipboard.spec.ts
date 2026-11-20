@@ -93,8 +93,14 @@ test("transparent PNG copying preserves axes under zoom, combines selection and 
       }
       return count;
     });
+    const occupiedColumns = Array.from({ length: canvas.width }, (_, x) => {
+      for (let y = 0; y < canvas.height; y++) {
+        if (pixels[(y * canvas.width + x) * 4 + 3]) return true;
+      }
+      return false;
+    });
     bitmap.close();
-    return { width: canvas.width, height: canvas.height, cornerAlpha: pixels[3], rows, url: canvas.toDataURL() };
+    return { width: canvas.width, height: canvas.height, cornerAlpha: pixels[3], occupiedColumns, rows, url: canvas.toDataURL() };
   });
   const copyFromMenu = async (multiple = false) => {
     await navigatorClipboardText(page, "before menu copy");
@@ -121,10 +127,24 @@ test("transparent PNG copying preserves axes under zoom, combines selection and 
   await page.locator("[data-duplicate]").first().click();
   await expect(page.locator(".status")).not.toHaveClass(/pending/, { timeout: 30_000 });
   for (const box of await page.locator("[data-select-card]").all()) await box.check();
+  await page.getByRole("button", { name: "サイズ統一", exact: true }).click();
+  const sizeDialog = page.getByRole("dialog", { name: "選択プロットのサイズを統一" });
+  const width = await sizeDialog.getByRole("spinbutton", { name: "幅 (px)" }).inputValue();
+  await expect(sizeDialog.getByRole("spinbutton", { name: "高さ (px)" })).toHaveValue(width);
+  await sizeDialog.getByRole("button", { name: "サイズを統一" }).click();
+  const plotAreas = await page.locator(".plot-stage clipPath rect").evaluateAll((rects) =>
+    rects.map((rect) => [rect.getAttribute("width"), rect.getAttribute("height")]));
+  expect(plotAreas).toHaveLength(2);
+  for (const [areaWidth, areaHeight] of plotAreas) expect(areaWidth).toBe(areaHeight);
   await copyFromMenu(true);
   const combined = await image();
-  expect(combined.width).toBeGreaterThan(full.width * 1.9);
-  expect(Math.abs(combined.height - full.height)).toBeLessThanOrEqual(2);
+  const center = Math.floor(combined.width / 2);
+  const leftEdge = combined.occupiedColumns.lastIndexOf(true, center);
+  const rightEdge = combined.occupiedColumns.indexOf(true, center + 1);
+  expect(center - leftEdge).toBeGreaterThan(0);
+  expect(rightEdge - center).toBeGreaterThan(0);
+  expect(rightEdge - leftEdge - 1).toBeLessThanOrEqual(9);
+  expect(combined.width).toBeLessThan(2 * Number(width));
   expect(combined.cornerAlpha).toBe(0);
   await navigatorClipboardText(page, "before shortcut");
   await page.keyboard.press("Control+c");

@@ -23,7 +23,12 @@ test("import baselines survive edits, migration, channel changes and template re
 });
 test("comparison legends occupy a band above the shared plotting and gate-editing area", () => {
   const data = { mode: "histogram", xRange: [0, 1], yRange: [0, 108], histogramSeries: [{}, {}] };
-  const stage = { clientWidth: 400, clientHeight: 320, getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 320 }) };
+  const stage = {
+    clientWidth: 400,
+    clientHeight: 320,
+    closest: () => null,
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 320 }),
+  };
   const geometry = renderer.geometry(stage, data);
   assert.equal(geometry.top, 63);
   assert.equal(geometry.contains({ clientX: 100, clientY: 40 }), false);

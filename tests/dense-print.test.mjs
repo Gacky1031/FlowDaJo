@@ -29,6 +29,10 @@ test("worksheet plot margins and typography shrink with the full chart", () => {
       all(measured[[3]]$area>.65),
       abs(measured[[2]]$ps-measured[[1]]$ps/2)<=1,
       abs(measured[[3]]$ps-measured[[1]]$ps/4)<=1)
+    card$width <- card$height <- 330
+    par(fig=c(0,.5,0,.5),new=FALSE)
+    draw_worksheet_card(card,data,list())
+    stopifnot(abs(diff(measured[[4]]$area))<1e-8)
     dev.off()
   `;
   const mac = process.platform === "darwin";

@@ -41,9 +41,12 @@ export function geometry(stage: HTMLElement, d: WorksheetData) {
   const w = stage.clientWidth,
     h = stage.clientHeight,
     left = 70,
-    right = w - 30,
     top = 25 + histogramLegendHeight(d),
-    bottom = h - 53,
+    plotCard = stage.closest<HTMLElement>(".plot-card"),
+    squareCard = !!plotCard && plotCard.style.width === plotCard.style.height,
+    side = Math.max(1, Math.min(w - 100, h - top - 53)),
+    right = squareCard ? left + side : w - 30,
+    bottom = squareCard ? top + side : h - 53,
     dx = d.xRange[1] - d.xRange[0] || 1,
     dy = d.yRange[1] - d.yRange[0] || 1,
     box = stage.getBoundingClientRect(),
@@ -429,6 +432,11 @@ export function drawPlot(
   histogramLegend(ctx, g, d, color);
   const yLabel = stage.querySelector<HTMLElement>(".axis-y");
   if (yLabel) yLabel.style.top = `${(g.top + g.bottom) / 2}px`;
+  const xLabel = stage.querySelector<HTMLElement>(".axis-x");
+  if (xLabel) {
+    xLabel.style.left = `${g.left}px`;
+    xLabel.style.width = `${g.right - g.left}px`;
+  }
 
   if (style?.showPlotTitle === false) return;
   ctx.fillStyle = "#3e494f";

@@ -663,9 +663,14 @@ worksheet_card_layout <- function(card,d,figure_size=par("fin")) {
   legend_height <- if(identical(d$mode,"histogram") && length(d$histogramSeries %||% list())>1)
     length(d$histogramSeries)*15+8 else 0
   margins <- c(53,70,min(25+legend_height,stage_height*.6),30)
+  mai <- margins/c(stage_height,stage_width,stage_height,stage_width)*figure_size[c(2,1,2,1)]
+  if(isTRUE(card$width==card$height)) {
+    plot_size <- figure_size-c(sum(mai[c(2,4)]),sum(mai[c(1,3)]))
+    extra <- plot_size-min(plot_size)
+    mai[c(4,1)] <- mai[c(4,1)]+extra
+  }
   list(scale=min(figure_size/c(stage_width,stage_height))*96,
-    mai=margins/c(stage_height,stage_width,stage_height,stage_width)*
-      figure_size[c(2,1,2,1)])
+    mai=mai)
 }
 draw_worksheet_card <- function(card,d,project,statistics=list(),sample_info=NULL) {
   saved <- par(c("ps","mex","mgp","tcl","lwd","mai"))

@@ -1730,7 +1730,8 @@ function batchSizeDialog() {
   }
   const dialog = document.createElement("dialog");
   dialog.setAttribute("aria-label", "選択プロットのサイズを統一");
-  dialog.innerHTML = `<form><h2>選択プロットのサイズを統一</h2><p class="hint">${targets.length}個のプロットに同じ幅と高さを適用します。</p><div class="grid-fields"><label>幅 (px)<input name="width" type="number" min="280" max="2000" step="10" value="${worksheetGrid.columnStep}"></label><label>高さ (px)<input name="height" type="number" min="270" max="1600" step="10" value="${worksheetGrid.rowStep}"></label></div><div class="axis-dialog-actions"><button type="button" data-cancel>キャンセル</button><button type="submit" class="primary">サイズを統一</button></div></form>`;
+  const squareSize = Math.min(worksheetGrid.columnStep, worksheetGrid.rowStep);
+  dialog.innerHTML = `<form><h2>選択プロットのサイズを統一</h2><p class="hint">${targets.length}個のプロットに同じ幅と高さを適用します。</p><div class="grid-fields"><label>幅 (px)<input name="width" type="number" min="280" max="2000" step="10" value="${squareSize}"></label><label>高さ (px)<input name="height" type="number" min="270" max="1600" step="10" value="${squareSize}"></label></div><div class="axis-dialog-actions"><button type="button" data-cancel>キャンセル</button><button type="submit" class="primary">サイズを統一</button></div></form>`;
   document.body.append(dialog);
   const close = () => {
     dialog.close();

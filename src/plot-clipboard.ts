@@ -1,4 +1,6 @@
 const FONT = "Segoe UI, Arial, sans-serif";
+const MAX_PLOT_GAP = 8;
+const COMPOSITE_PADDING = 4;
 
 function loadImage(url: string) {
   return new Promise<HTMLImageElement>((resolve, reject) => {
@@ -9,8 +11,8 @@ function loadImage(url: string) {
   });
 }
 
-// Composes the on-screen plot (canvas, gate overlay and axis names) into one PNG.
-export async function plotStageBlob(stage: HTMLElement): Promise<Blob> {
+// Composes the on-screen plot, gate overlay and axis names on a transparent canvas.
+async function plotStageCanvas(stage: HTMLElement): Promise<CanvasRenderingContext2D> {
   const source = stage.querySelector("canvas");
   const w = stage.clientWidth;
   const h = stage.clientHeight;
@@ -47,51 +49,102 @@ export async function plotStageBlob(stage: HTMLElement): Promise<Blob> {
     // Match the plot's logical margins, independently of CSS zoom and the
     // rotated button's screen-space rectangle (which can be rounded by WebView).
     const vertical = label.classList.contains("axis-y");
-    const x = vertical ? 14 : (70 + w - 30) / 2;
+    const labelWidth = Number.parseFloat(label.style.width) || w - 100;
+    const x = vertical ? 14 : (Number.parseFloat(label.style.left) || 70) + labelWidth / 2;
     const y = vertical ? Number.parseFloat(label.style.top) || h / 2 : h - 12;
-    if (label.classList.contains("axis-y")) {
+    if (vertical) {
       ctx.save();
       ctx.translate(x, y);
       ctx.rotate(-Math.PI / 2);
       ctx.fillText(text, 0, 0, label.clientWidth);
       ctx.restore();
-    } else ctx.fillText(text, x, y, Math.max(1, w - 100));
+    } else ctx.fillText(text, x, y, Math.max(1, labelWidth));
   }
 
+  return ctx;
+}
+
+function pngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
   return new Promise((resolve, reject) =>
-    out.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("PNGを作成できません"))), "image/png"),
+    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("PNGを作成できません"))), "image/png"),
   );
+}
+
+export async function plotStageBlob(stage: HTMLElement): Promise<Blob> {
+  return pngBlob((await plotStageCanvas(stage)).canvas);
+}
+
+function visibleBounds(context: CanvasRenderingContext2D) {
+  const { width, height } = context.canvas;
+  const pixels = context.getImageData(0, 0, width, height).data;
+  let left = width, top = height, right = 0, bottom = 0;
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (!pixels[(y * width + x) * 4 + 3]) continue;
+      left = Math.min(left, x);
+      top = Math.min(top, y);
+      right = Math.max(right, x + 1);
+      bottom = y + 1;
+    }
+  }
+  return right > left ? { left, top, width: right - left, height: bottom - top } : { left: 0, top: 0, width, height };
+}
+
+// Remove blank strips shared across the layout, preserving alignment and
+// intentional overlaps. Keep a little space between neighboring plots.
+function compactOffsets(intervals: { start: number; size: number }[]) {
+  const sorted = intervals.map((interval, index) => ({ ...interval, index }))
+    .sort((a, b) => a.start - b.start);
+  let end = sorted[0].start;
+  let removed = end - COMPOSITE_PADDING;
+  const offsets: number[] = [];
+  for (const { start, size, index } of sorted) {
+    removed += Math.max(0, start - end - MAX_PLOT_GAP);
+    offsets[index] = start - removed;
+    end = Math.max(end, start + size);
+  }
+  return offsets;
 }
 
 export async function plotsBlob(stages: HTMLElement[]): Promise<Blob> {
   if (!stages.length) throw new Error("コピーするプロットを選択してください");
   if (stages.length === 1) return plotStageBlob(stages[0]);
+  const board = stages[0].closest<HTMLElement>(".board");
+  const zoom = board ? board.getBoundingClientRect().width / board.offsetWidth || 1 : 1;
   const bounds = stages.map((stage) => {
     const rect = stage.getBoundingClientRect();
     if (!rect.width || !rect.height) throw new Error("表示中のプロットを選択してください");
-    const scale = rect.width / stage.clientWidth;
-    return { left: rect.left / scale, top: rect.top / scale, width: stage.clientWidth, height: stage.clientHeight };
+    return { left: rect.left / zoom, top: rect.top / zoom, width: stage.clientWidth, height: stage.clientHeight };
   });
-  const left = Math.min(...bounds.map((box) => box.left));
-  const top = Math.min(...bounds.map((box) => box.top));
-  const width = Math.ceil(Math.max(...bounds.map((box) => box.left + box.width)) - left);
-  const height = Math.ceil(Math.max(...bounds.map((box) => box.top + box.height)) - top);
-  const ratio = Math.max(1, ...stages.map((stage) => stage.querySelector("canvas")!.width / stage.clientWidth));
-  if (width * height * ratio * ratio > 100_000_000) throw new Error("コピー範囲が大きすぎます。プロット数や配置間隔を減らしてください");
+  const images = await Promise.all(stages.map(async (stage, index) => {
+    const context = await plotStageCanvas(stage);
+    const crop = visibleBounds(context);
+    const { left, top, width, height } = bounds[index];
+    const ratioX = context.canvas.width / width;
+    const ratioY = context.canvas.height / height;
+    return {
+      canvas: context.canvas, crop, ratioX, ratioY,
+      left: left + crop.left / ratioX, top: top + crop.top / ratioY,
+      width: crop.width / ratioX, height: crop.height / ratioY,
+    };
+  }));
+  const xs = compactOffsets(images.map((image) => ({ start: image.left, size: image.width })));
+  const ys = compactOffsets(images.map((image) => ({ start: image.top, size: image.height })));
+  const ratio = Math.max(1, ...images.map((image) => Math.max(image.ratioX, image.ratioY)));
+  const width = Math.ceil((Math.max(...images.map((image, i) => xs[i] + image.width)) + COMPOSITE_PADDING) * ratio);
+  const height = Math.ceil((Math.max(...images.map((image, i) => ys[i] + image.height)) + COMPOSITE_PADDING) * ratio);
+  if (width * height > 100_000_000) throw new Error("コピー範囲が大きすぎます。プロット数や配置間隔を減らしてください");
   const canvas = document.createElement("canvas");
-  canvas.width = Math.ceil(width * ratio);
-  canvas.height = Math.ceil(height * ratio);
+  canvas.width = width;
+  canvas.height = height;
   const context = canvas.getContext("2d");
   if (!context) throw new Error("画像を作成できません");
-  const images = await Promise.all(stages.map(async (stage) => createImageBitmap(await plotStageBlob(stage))));
-  try {
-    images.forEach((bitmap, index) => {
-      const box = bounds[index];
-      context.drawImage(bitmap, (box.left - left) * ratio, (box.top - top) * ratio, box.width * ratio, box.height * ratio);
-    });
-    return await new Promise<Blob>((resolve, reject) => canvas.toBlob((blob) =>
-      blob ? resolve(blob) : reject(new Error("PNGを作成できません")), "image/png"));
-  } finally { images.forEach((bitmap) => bitmap.close()); }
+  images.forEach((image, i) => {
+    const { crop } = image;
+    context.drawImage(image.canvas, crop.left, crop.top, crop.width, crop.height,
+      Math.round(xs[i] * ratio), Math.round(ys[i] * ratio), image.width * ratio, image.height * ratio);
+  });
+  return pngBlob(canvas);
 }
 
 export async function copyPlotToClipboard(stage: HTMLElement | HTMLElement[]) {
