@@ -98,6 +98,32 @@ header input {
 .spacer {
   flex: 1;
 }
+.workflow-dialog { width: min(510px, 92vw); max-height: 82vh; overflow: auto; }
+.workflow-choice, .recent-analysis {
+  display: grid; gap: 3px; width: 100%; text-align: left; white-space: normal;
+  overflow-wrap: anywhere; padding: 8px 12px; margin-bottom: 6px;
+}
+.workflow-choice small, .recent-analysis small { color: #506879; }
+.workflow-choice:first-of-type { border-color: #4583a7; }
+.start-screen { flex: 1; overflow: auto; background: #f5f8fa; }
+.start-content { width: min(100%, 780px); margin: 0 auto; padding: clamp(32px, 8vh, 78px) 24px 32px; }
+.start-content h1 { margin: 0 0 24px; font-size: 25px; font-weight: 600; color: #253c53; }
+.start-choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 245px), 1fr)); gap: 12px; }
+.start-choice { display: grid; align-content: center; gap: 8px; min-height: 88px; padding: 16px 20px; text-align: left; white-space: normal; }
+.start-choice strong { font-size: 16px; }
+.start-choice small { font-size: 12px; color: #516778; }
+.start-choice.preferred { border-color: #6b97af; background: #eaf4f8; }
+.start-choice:hover { border-color: #357998; background: #e0eff6; }
+.recent-analyses { margin-top: 30px; }
+.recent-heading { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.recent-heading h2 { font-size: 14px; margin: 0; }
+.recent-analysis { margin-bottom: 0; border-radius: 0; padding: 10px 12px; }
+.recent-analysis + .recent-analysis { border-top: 0; }
+#app.at-start .shell { display: flex; }
+#app.at-start main { flex: 1; }
+#app.at-start :is(.browser, .sample-sidebar-resize, .sheet-tabs, .workspace-heading, .viewport, #experiment, #project-save-status) { display: none; }
+#app.at-start footer > span[title] { display: none; }
+#project-save-status { white-space: nowrap; }
 .toolbar {
   position: relative;
   z-index: 50;
@@ -121,6 +147,7 @@ header input {
 .toolbar-menu > div button { appearance: none; -webkit-appearance: none; display: block; margin: 0; width: 100%; min-height: 34px; font: inherit; line-height: 18px; padding: 7px 9px; text-align: left; white-space: normal; }
 .toolbar-menu > div button:hover,
 .toolbar-menu > div button:focus-visible { background: #eaf3fb; outline: 2px solid #7baed0; outline-offset: -2px; }
+.toolbar-menu hr, .worksheet-actions-menu hr { width: 100%; border: 0; border-top: 1px solid #d6dfe5; margin: 3px 0; }
 .divider {
   height: 20px;
   border-left: 1px solid #d4dce3;
@@ -167,12 +194,13 @@ h2 {
   color: #60778a;
   margin: 18px 0 12px;
 }
-.browser h2 {
-  margin: 17px 12px;
-}
-.browser h2 span {
-  float: right;
-}
+.sample-browser-heading { display: flex; align-items: center; justify-content: space-between; gap: 6px; position: sticky; top: 0; z-index: 2; background: #fafbfd; padding: 8px 5px 8px 12px; }
+.sample-browser-heading h2 { margin: 0; font-size: 12px; }
+.sample-browser-heading h2 span { margin-left: 5px; font-weight: 400; }
+#toggle-left-sidebar { display: inline-flex; align-items: center; justify-content: center; min-width: 28px; min-height: 28px; padding: 4px; border-color: transparent; background: transparent; }
+#toggle-left-sidebar:hover { background: #e7f0f7; }
+.sidebar-chevron { width: 8px; height: 8px; border: solid #456273; border-width: 0 2px 2px 0; transform: rotate(135deg); }
+.sidebar-rail-label { display: none; }
 .sample-sort-control {
   display: flex;
   align-items: center;
@@ -1218,7 +1246,7 @@ th:first-child {
 .tree-help {
   margin: 22px 12px 12px;
 }
-.browser > button {
+#show-population {
   margin: 0 9px;
   width: calc(100% - 18px);
   font-size: 11px;
@@ -1423,11 +1451,16 @@ dialog.properties::backdrop { background: #102e4555; }
 }
 
 .shell.sidebar-left-hidden {
-  grid-template-columns: minmax(0, 1fr);
+  grid-template-columns: 34px minmax(0, 1fr);
 }
 .shell.sidebar-left-hidden > .browser {
-  display: none;
+  overflow: hidden;
 }
+.sidebar-left-hidden .sample-browser-heading { justify-content: center; padding: 8px 2px; }
+.sidebar-left-hidden .sample-browser-heading h2 { display: none; }
+.sidebar-left-hidden #toggle-left-sidebar { flex-direction: column; gap: 9px; padding-block: 8px; }
+.sidebar-left-hidden .sidebar-chevron { transform: rotate(-45deg); }
+.sidebar-left-hidden .sidebar-rail-label { display: inline; writing-mode: vertical-rl; font-size: 11px; }
 .shell.sidebar-left-hidden > .sample-sidebar-resize { display: none; }
 
 .plot-pop > button {

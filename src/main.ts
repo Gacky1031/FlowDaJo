@@ -63,6 +63,10 @@ import { cardTitle, populationTitle, titleModeControl } from "./card-title";
 import { copyPlotToClipboard } from "./plot-clipboard";
 import { histogramAxisLabel, histogramSources, histogramExpansionOwner, expandHistogram, mergeHistograms } from "./histogram";
 import { editHistogramComparison } from "./histogram-ui";
+import { describeAnalysis, identifyProject, newSourceFiles, pathKey, projectSources, recentAnalyses, recordRecent, sameExperiment, trackSource, type RecentAnalysis, type SourceManifest } from "./project-history";
+import { chooseWorkflow, type WorkflowChoice } from "./workflow-dialog";
+import { reconcileDivaRevision, type DivaImport } from "./diva-refresh";
+import { workspaceToolbar, startScreen } from "./workspace-navigation";
 import "./style.css";
 const app = document.querySelector<HTMLDivElement>("#app")!;
 let project: Project = migrate({
@@ -228,6 +232,25 @@ let history: Project[] = [],
 const recoveryKey = "flowdesk-unsaved-project-v1";
 let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
 let recoveryStorageFailed = false;
+let currentRecent: RecentAnalysis | undefined;
+let editRevision = 0;
+function storeRecent(entry: RecentAnalysis) {
+  currentRecent = entry;
+  try { recordRecent(entry); }
+  catch { message("解析履歴をこの端末に記録できません。「保存した解析を開く」から再開できます。", true); }
+}
+function rememberView() {
+  if (dirty) { scheduleRecovery(); return; }
+  if (currentRecent && projectPath) {
+    storeRecent({ ...currentRecent, sampleId, sampleName: sample()?.name ?? "",
+      sheetId: sheet().id, sheetName: sheet().name });
+  }
+}
+function recentDetail(entry: RecentAnalysis) {
+  const date = entry.savedAt ? new Date(entry.savedAt).toLocaleString("ja-JP") : "";
+  return [date && "最終保存 " + date, entry.sampleCount + " サンプル", entry.sampleName,
+    entry.sheetName && "表示シート「" + entry.sheetName + "」", entry.sheets.join(" · ")].filter(Boolean).join(" ／ ");
+}
 const sheet = () =>
   project.worksheets!.find((s) => s.id === project.activeWorksheet)!;
 const sample = (id = sampleId) => project.samples.find((s) => s.id === id);
@@ -460,9 +483,13 @@ function updateSidebarVisibility() {
   shell?.classList.toggle("sidebar-left-hidden", !leftSidebarVisible);
   const leftButton = document.querySelector<HTMLButtonElement>("#toggle-left-sidebar");
   if (leftButton) {
-    leftButton.textContent = leftSidebarVisible ? "サンプル欄を隠す" : "サンプル欄を表示";
-    leftButton.setAttribute("aria-pressed", String(!leftSidebarVisible));
+    const label = leftSidebarVisible ? "サンプル欄を折りたたむ" : "サンプル欄を表示";
+    leftButton.title = label;
+    leftButton.setAttribute("aria-label", label);
+    leftButton.setAttribute("aria-expanded", String(leftSidebarVisible));
   }
+  const content = document.getElementById("sample-browser-content");
+  if (content) content.hidden = !leftSidebarVisible;
 }
 function wireSampleSidebarResize() {
   const shell = document.querySelector<HTMLElement>(".shell");
@@ -708,6 +735,7 @@ async function restoreRecovery() {
     jobs.invalidate();
     project = migrate(snapshot.project);
     projectPath = snapshot.projectPath;
+    currentRecent = projectPath ? recentAnalyses().find(r => pathKey(r.path) === pathKey(projectPath!)) : undefined;
     sampleId = project.samples.some((item) => item.id === snapshot!.sampleId) ? snapshot.sampleId : project.samples[0]?.id ?? "";
     activeCard = sheet().plots[0]?.id ?? "";
     history = []; future = [];
@@ -729,6 +757,7 @@ const compKey = (c: Sample["compensation"] | undefined) =>
       ])
     : "";
 function remember() {
+  editRevision++;
   history.push(clone());
   if (history.length > 40) history.shift();
   future = [];
@@ -740,6 +769,14 @@ function message(text: string, error = false) {
   statusBar();
 }
 function statusBar() {
+  const badge = document.getElementById("project-save-status");
+  if (badge) {
+    const savedAt = currentRecent?.savedAt ?? project.savedAt;
+    badge.textContent = dirty ? "未保存の変更" : projectPath
+      ? "保存済み" + (savedAt ? " " + new Date(savedAt).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" }) : "")
+      : "保存先未設定";
+    badge.title = projectPath ?? "";
+  }
   const f = document.querySelector("footer");
   if (f) {
     f.className = `status ${pending ? "pending" : ""} ${failed ? "error" : ""}`;
@@ -1158,6 +1195,9 @@ function render() {
     sx = scroll?.scrollLeft ?? 0,
     sy = scroll?.scrollTop ?? 0;
   const widgets = sheet().widgets ?? [];
+  const atStart = !projectPath && !dirty && !project.samples.length && !history.length && !future.length;
+  const recent = recentAnalyses();
+  app.classList.toggle("at-start", atStart);
   const statisticsWidgets = widgets.filter(isStatisticsWidget);
   const compensationWidgets = widgets.filter((widget): widget is CompensationWidget => widget.type === "compensation");
   const printPages = sheet().printPages ?? [];
@@ -1166,7 +1206,7 @@ function render() {
   const worksheetItemCount = sheet().plots.length + widgets.length;
   const gridColumns = Math.min(8, Math.max(1, Math.ceil(Math.sqrt(Math.max(1, worksheetItemCount)))));
   const gridRows = Math.min(20, Math.max(1, Math.ceil(Math.max(1, worksheetItemCount) / gridColumns)));
-  app.innerHTML = `<header><strong>FlowDaJo <span>WORKSPACE</span></strong><input id="experiment" value="${esc(project.name)}" aria-label="Experiment name"><span class="spacer"></span><span>R / flowCore · 0.4.7</span></header><nav class="toolbar"><button id="import" class="primary">＋ FCS</button><button id="folder">DIVAフォルダ</button><button id="diva">DIVA XML</button><button id="demo">デモ</button><button id="new-analysis">新規解析</button><span class="divider"></span><button id="load">開く</button><button id="save">保存</button><button id="undo" ${history.length ? "" : "disabled"} title="Ctrl+Z">↶ 戻す</button><button id="redo" ${future.length ? "" : "disabled"} title="Ctrl+Y">↷ やり直す</button><span class="spacer"></span><button id="batch" title="個別ゲートの階層を他サンプルへコピー">ゲート階層コピー</button><button id="csv" title="全サンプル・全分画の統計をCSVで出力">統計 CSV</button><button id="pdf">Worksheet PDF</button><button id="report">全サンプル report</button><button id="template" title="現在のワークシートとゲート定義だけをテンプレート保存">テンプレート</button><button id="toggle-properties" title="軸・補正・分画の詳細設定">解析設定</button></nav><div class="shell" style="--sample-sidebar-width:${sampleSidebarWidth}px"><aside class="browser"><h2>Samples & populations <span>${project.samples.length}</span></h2><div id="tree">${tree()}</div><div class="hint tree-help">集団をダブルクリック、またはワークシートへドラッグしてプロットを追加。Globalは1サンプル、Normalは複数サンプルを比較します。</div><button id="show-population">選択集団をプロットに追加</button></aside><div id="sample-sidebar-resize" class="sample-sidebar-resize" role="separator" aria-label="サンプル情報バーの幅を調整" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="700" aria-valuenow="${sampleSidebarWidth}" tabindex="0" title="ドラッグまたは左右矢印キーでサンプル欄の幅を調整"></div><main><div class="sheet-tabs">${project.worksheets!.map((s) => `<button data-sheet="${s.id}" class="${s.id === sheet().id ? "active" : ""}">${esc(s.name)} <small>${s.mode === "normal" ? "Normal" : "Global"} · ${s.plots.length}</small></button>`).join("")}<button id="new-sheet" title="ワークシートを追加">＋</button><button id="clone-sheet" title="ワークシートを複製">⧉</button></div><div class="workspace-heading"><input id="sheet-name" value="${esc(sheet().name)}" aria-label="Worksheet name"><div class="sheet-mode" aria-label="ワークシートモード"><span>Mode:</span><button type="button" data-sheet-mode="global" class="${worksheetMode() === "global" ? "active" : ""}" title="選択サンプルを全プロットへ一括適用">Global</button><button type="button" data-sheet-mode="normal" class="${worksheetMode() === "normal" ? "active" : ""}" title="サンプルごとに固定したプロットを比較">Normal</button></div><button id="add-plot" class="primary">＋ Plot</button><button id="add-print-page" title="A4の印刷範囲を追加">＋ A4ページ</button><details class="widget-add-menu"><summary title="ワークシートウィジェットを追加">＋ ウィジェット</summary><div><button id="statistics-widget-settings" type="button">Population statistics</button><button id="compensation-widget-add" type="button">Compensation調整</button></div></details><details class="worksheet-actions-menu"><summary>解析操作 ▾</summary><div><button id="standard-expansion" type="button" title="FSC/SSCの定型展開を追加">FSC / SSC 定型展開</button><button id="compensation-expansion" type="button" title="FSC-Aを横軸、選択蛍光を縦軸にしたコンペ調整用プロットを作成">Comp定型解析</button><button id="batch-plots-sheet" type="button" title="選択したプロット・ウィジェットを他サンプルへ展開" ${worksheetMode() === "normal" ? "" : "disabled"}>Normal 選択項目を展開</button></div></details><div class="grid-arrange-control"><button id="arrange" title="各プロットを最も近いグリッドに揃える">グリッド整列</button><details class="grid-arrange-menu"><summary aria-label="グリッド配置の行数と列数を選択" title="行数と列数を指定">▾</summary><form id="grid-arrange-form"><strong>配置グリッド</strong><div class="grid-fields"><label>行<input name="rows" type="number" min="1" max="20" value="${gridRows}"></label><label>列<input name="columns" type="number" min="1" max="20" value="${gridColumns}"></label></div><label>対象<select name="scope"><option value="all">ワークシート全体</option><option value="selected">選択した項目</option></select></label><button class="primary" type="submit">この行 × 列で配置</button></form></details></div><span class="zoom-controls"><button id="zoom-out">−</button><output id="zoom-value">100%</output><button id="zoom-in">＋</button><button id="zoom-reset">1:1</button></span><span id="selection-info" class="selection-info">選択: ${selectedCards.size + selectedWidgets.size}</span><span class="spacer"></span><div class="gate-tools">${[
+  app.innerHTML = `<header><strong>FlowDaJo <span>WORKSPACE</span></strong><input id="experiment" value="${esc(project.name)}" aria-label="Experiment name"><span class="spacer"></span><span>R / flowCore · 0.4.7</span></header>${workspaceToolbar(atStart, recent.length > 0, history.length > 0, future.length > 0)}<div class="shell" style="--sample-sidebar-width:${sampleSidebarWidth}px"><aside class="browser" aria-label="サンプル欄"><div class="sample-browser-heading"><h2>サンプルと分画 <span>${project.samples.length}</span></h2><button id="toggle-left-sidebar" type="button" aria-controls="sample-browser-content"><span aria-hidden="true" class="sidebar-chevron"></span><span aria-hidden="true" class="sidebar-rail-label">サンプル</span></button></div><div id="sample-browser-content"><div id="tree">${tree()}</div><div class="hint tree-help">集団をダブルクリック、またはワークシートへドラッグしてプロットを追加。Globalは1サンプル、Normalは複数サンプルを比較します。</div><button id="show-population">選択集団をプロットに追加</button></div></aside><div id="sample-sidebar-resize" class="sample-sidebar-resize" role="separator" aria-label="サンプル情報バーの幅を調整" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="700" aria-valuenow="${sampleSidebarWidth}" tabindex="0" title="ドラッグまたは左右矢印キーでサンプル欄の幅を調整"></div><main><div class="sheet-tabs">${project.worksheets!.map((s) => `<button data-sheet="${s.id}" class="${s.id === sheet().id ? "active" : ""}">${esc(s.name)} <small>${s.mode === "normal" ? "Normal" : "Global"} · ${s.plots.length}</small></button>`).join("")}<button id="new-sheet" title="ワークシートを追加">＋</button><button id="clone-sheet" title="ワークシートを複製">⧉</button></div><div class="workspace-heading"><input id="sheet-name" value="${esc(sheet().name)}" aria-label="Worksheet name"><div class="sheet-mode" aria-label="ワークシートモード"><span>Mode:</span><button type="button" data-sheet-mode="global" class="${worksheetMode() === "global" ? "active" : ""}" title="選択サンプルを全プロットへ一括適用">Global</button><button type="button" data-sheet-mode="normal" class="${worksheetMode() === "normal" ? "active" : ""}" title="サンプルごとに固定したプロットを比較">Normal</button></div><button id="add-plot" class="primary">＋ Plot</button><button id="add-print-page" title="A4の印刷範囲を追加">＋ A4ページ</button><details class="widget-add-menu"><summary title="ワークシートウィジェットを追加">＋ ウィジェット</summary><div><button id="statistics-widget-settings" type="button">Population statistics</button><button id="compensation-widget-add" type="button">Compensation調整</button></div></details><details class="worksheet-actions-menu"><summary>解析操作 ▾</summary><div><button id="standard-expansion" type="button" title="FSC/SSCの定型展開を追加">FSC / SSC 定型展開</button><button id="compensation-expansion" type="button" title="FSC-Aを横軸、選択蛍光を縦軸にしたコンペ調整用プロットを作成">Comp定型解析</button><button id="batch-plots-sheet" type="button" title="選択したプロット・ウィジェットを他サンプルへ展開" ${worksheetMode() === "normal" ? "" : "disabled"}>Normal 選択項目を展開</button></div></details><div class="grid-arrange-control"><button id="arrange" title="各プロットを最も近いグリッドに揃える">グリッド整列</button><details class="grid-arrange-menu"><summary aria-label="グリッド配置の行数と列数を選択" title="行数と列数を指定">▾</summary><form id="grid-arrange-form"><strong>配置グリッド</strong><div class="grid-fields"><label>行<input name="rows" type="number" min="1" max="20" value="${gridRows}"></label><label>列<input name="columns" type="number" min="1" max="20" value="${gridColumns}"></label></div><label>対象<select name="scope"><option value="all">ワークシート全体</option><option value="selected">選択した項目</option></select></label><button class="primary" type="submit">この行 × 列で配置</button></form></details></div><span class="zoom-controls"><button id="zoom-out">−</button><output id="zoom-value">100%</output><button id="zoom-in">＋</button><button id="zoom-reset">1:1</button></span><span id="selection-info" class="selection-info">選択: ${selectedCards.size + selectedWidgets.size}</span><span class="spacer"></span><div class="gate-tools">${[
     ["select", "選択 / 編集"],
     ["rectangle", "矩形"],
     ["polygon", "多角形"],
@@ -1184,16 +1224,12 @@ function render() {
   document.getElementById("add-print-page")!.insertAdjacentHTML("beforebegin", `<button id="toggle-print-layout" type="button" class="${printLayoutMode ? "active" : ""}" aria-pressed="${printLayoutMode}">${printLayoutMode ? "印刷枠を編集中" : "印刷枠を編集"}</button>`);
   document.getElementById("zoom-reset")!.insertAdjacentHTML("afterend", '<button id="zoom-fit" type="button" title="ワークシートの全項目を表示">全体</button><button id="zoom-selection" type="button" title="選択した項目を画面に表示">選択</button>');
   const toolbar = document.querySelector<HTMLElement>(".toolbar")!;
-  const group = (title: string, ids: string[], before: HTMLElement) => {
-    const menu = document.createElement("details");
-    menu.className = "toolbar-menu";
-    menu.innerHTML = `<summary>${title} ▾</summary><div popover="manual"></div>`;
-    for (const id of ids) {
-      const button = document.getElementById(id);
-      if (button) menu.querySelector("div")!.append(button);
-    }
+  toolbar.querySelectorAll<HTMLDetailsElement>(".toolbar-menu").forEach(menu => {
     menu.addEventListener("click", (event) => {
-      if ((event.target as Element).closest("button")) menu.open = false;
+      if ((event.target as Element).closest("button")) {
+        menu.open = false;
+        if (menu.contains(document.activeElement)) menu.querySelector("summary")?.focus();
+      }
     });
     menu.addEventListener("toggle", () => {
       if (!menu.isConnected) return;
@@ -1204,15 +1240,23 @@ function render() {
       }
       positionToolbarMenu(menu);
     });
-    toolbar.insertBefore(menu, before);
-    return menu;
+  });
+  document.getElementById("experiment")!.insertAdjacentHTML("afterend", '<span id="project-save-status" aria-live="polite"></span>');
+  if (atStart) {
+    const rows = recent.slice(0, 3).map((r, i) =>
+      '<button class="recent-analysis" data-recent="' + i + '" title="' + esc(r.path) + '"><strong>' + esc(r.name) +
+      '</strong><small>' + esc(recentDetail(r)) + '</small></button>').join("");
+    document.querySelector(".viewport")!.insertAdjacentHTML("beforebegin", startScreen(recent.length, rows));
+    document.querySelectorAll<HTMLButtonElement>("[data-recent]").forEach(b => b.onclick = () => void loadProject(recent[Number(b.dataset.recent)].path));
+  }
+  const showRecent = async () => {
+    const path = await chooseWorkflow("最近の解析", recent.map(r => ({ value: r.path, label: r.name, detail: recentDetail(r) + " ／ " + r.path })));
+    if (path) await loadProject(path);
   };
-  const files = group("ファイル", ["new-analysis", "folder", "diva", "load", "template", "demo"], document.getElementById("undo")!);
-  files.querySelector("div")!.insertAdjacentHTML("afterbegin", '<button id="save-from-menu" type="button">プロジェクトを保存…</button>');
-  document.getElementById("template")!.textContent = "テンプレートを保存…";
-  files.querySelector("div")!.insertAdjacentHTML("beforeend", '<button id="apply-template" type="button">テンプレートを適用…</button>');
-  group("出力", ["csv", "pdf", "report"], document.getElementById("toggle-properties")!);
-  document.querySelector<HTMLElement>(".browser h2")?.insertAdjacentHTML("afterend", `<label class="sample-sort-control">並び順 <select id="sample-sort" aria-label="サンプルの並び順">${selectOptions([{ value: "import", label: "取り込み順" }, { value: "name", label: "名前順" }, { value: "manual", label: "手動" }], project.sampleSort ?? "import")}</select></label>`);
+  on("recent-projects", showRecent);
+  on("home-recent-all", showRecent);
+  document.querySelector(".worksheet-actions-menu > div")!.insertAdjacentHTML("beforeend", '<hr><button id="apply-template">テンプレートを適用…</button><button id="template">このシートをテンプレートに保存…</button>');
+  document.getElementById("sample-browser-content")!.insertAdjacentHTML("afterbegin", `<label class="sample-sort-control">並び順 <select id="sample-sort" aria-label="サンプルの並び順">${selectOptions([{ value: "import", label: "取り込み順" }, { value: "name", label: "名前順" }, { value: "manual", label: "手動" }], project.sampleSort ?? "import")}</select></label>`);
   document.querySelector<HTMLElement>(".sample-sort-control")?.insertAdjacentHTML("afterend", `<input id="sample-search" class="sample-search" type="search" value="${esc(sampleSearch)}" placeholder="サンプル名を検索" aria-label="サンプル名を検索">`);
   document.querySelector<HTMLElement>("#sample-search")?.insertAdjacentHTML("afterend", `<input id="population-search" class="sample-search" type="search" value="${esc(populationSearch)}" placeholder="分画名を検索" aria-label="分画名を検索">`);
   const filterSamples = () => document.querySelectorAll<HTMLElement>(".sample-group").forEach((group) => {
@@ -1228,10 +1272,6 @@ function render() {
   };
   filterSamples();
   decorateSampleOrder();
-  document.querySelector<HTMLElement>(".toolbar")?.insertAdjacentHTML(
-    "beforeend",
-    '<button id="toggle-left-sidebar" type="button" aria-label="サンプル欄を切り替え" title="サンプルと集団のサイドバーを表示・非表示">サンプル欄を隠す</button>',
-  );
   updateSidebarVisibility();
   document.querySelector<HTMLElement>("#selection-info")?.insertAdjacentHTML(
     "beforebegin",
@@ -1382,6 +1422,7 @@ function chooseSample(id: string, preserveGateSelection = false) {
     gateSelectionAnchor = null;
   }
   sampleId = id;
+  rememberView();
   project.selectedGate = "root";
   selectedGate = "";
   data = { plots: {}, stats: {}, errors: {}, workerPid: data.workerPid };
@@ -2650,6 +2691,64 @@ function prepareWidgetContextSelection(widget: WorksheetWidget) {
   });
   updatePlotSelectionControls();
 }
+async function copyToNormalSheet() {
+  const owner = sample();
+  const sources = selectedWorksheetItems();
+  if (!sources.length && card()) sources.push(card()!);
+  if (!sources.length || !owner || worksheetMode() !== "global") return;
+  const normal = project.worksheets!.filter(w => w.mode === "normal");
+  const targetId = await chooseWorkflow("比較用のNormalシートに追加", [
+    ...normal.map(w => ({ value: w.id, label: w.name, detail: w.plots.length + " プロット" })),
+    { value: "new", label: "新しいNormalシートを作る", detail: owner.name + " の選択項目をコピー" },
+  ]);
+  if (!targetId) return;
+  let destination = normal.find(w => w.id === targetId);
+  remember();
+  if (!destination) {
+    let name = "サンプル比較";
+    let index = 2;
+    while (project.worksheets!.some(w => w.name === name)) name = "サンプル比較 " + index++;
+    destination = { id: uid(), name, mode: "normal", plots: [], widgets: [], zoom: 1,
+      printPages: [{ id: uid(), left: 0, top: 0, orientation: "landscape" }] };
+    project.worksheets!.push(destination);
+  }
+  const occupied = [...destination.plots, ...(destination.widgets ?? [])];
+  const startX = Math.min(...sources.map(i => i.left)), startY = Math.min(...sources.map(i => i.top));
+  const left = worksheetGrid.originX;
+  const top = occupied.length ? Math.max(...occupied.map(i => i.top + i.height)) + 24 : worksheetGrid.originY;
+  selectedCards.clear();
+  selectedWidgets.clear();
+  selectedGates.clear();
+  selectedGate = "";
+  activeCard = "";
+  focusedCard = "";
+  for (const source of sources) {
+    const copy = structuredClone(source);
+    copy.id = uid();
+    copy.sampleId = owner.id;
+    copy.left += left - startX;
+    copy.top += top - startY;
+    if (isPlotItem(copy)) {
+      destination.plots.push(copy);
+      selectedCards.add(copy.id);
+      activeCard ||= copy.id;
+    } else {
+      if (copy.type === "compensation") copy.targetSampleIds = [owner.id];
+      (destination.widgets ??= []).push(copy);
+      selectedWidgets.add(copy.id);
+    }
+  }
+  project.activeWorksheet = destination.id;
+  changed();
+  const viewport = document.querySelector(".viewport");
+  viewport?.scrollTo({ left: 0, top: Math.max(0, (top - 24) * (destination.zoom ?? 1)) });
+  message(`「${destination.name}」に ${owner.name} の ${sources.length} 項目を追加しました。選択したまま他サンプルへ展開できます。`);
+}
+function comparisonAction(): MenuAction {
+  return worksheetMode() === "global"
+    ? { label: "比較用のNormalシートに追加…", disabled: !sample(), run: () => void copyToNormalSheet() }
+    : { label: "Normal: 選択項目を他サンプルへ展開…", run: batchWorksheetItemsToSamples };
+}
 function plotSettingsActions(): MenuAction[] {
   const targets = selectedPlots();
   const prefix = targets.length > 1 ? `選択した${targets.length}プロットの` : "";
@@ -2666,7 +2765,7 @@ function plotSettingsActions(): MenuAction[] {
     { label: `${prefix}ゲート輪郭を選択…`, disabled: !hasGateChoices, run: () => batchPlotSettingsDialog("gates") },
     { label: targets.length > 1 ? `${prefix}表示設定…` : "プロット表示設定…", run: () => plotOptions(targets[0]) },
     { label: targets.length > 1 ? `選択した${targets.length}プロットをクリップボードにコピー (Ctrl+C)` : "このプロットをクリップボードにコピー", run: () => void copyPlot(targets[0]) },
-    { label: "Normal: 選択項目を他サンプルへ展開…", disabled: worksheetMode() !== "normal", run: () => batchWorksheetItemsToSamples() },
+    comparisonAction(),
   ];
 }
 function gateMenu(g: Gate, x: number, y: number, c?: WorksheetPlot, widget?: WorksheetWidget, sampleOverride?: string) {
@@ -2698,7 +2797,7 @@ function gateMenu(g: Gate, x: number, y: number, c?: WorksheetPlot, widget?: Wor
     // A right-click on a visible gate replaces the plot context menu. Keep
     // plot-level controls reachable there, especially displayed-gate settings.
     ...(c ? plotSettingsActions() : []),
-    ...(widget ? [{ label: "Normal: 選択項目を他サンプルへ展開…", disabled: worksheetMode() !== "normal", run: () => batchWorksheetItemsToSamples() }, widgetDeleteAction(widget)] : []),
+    ...(widget ? [comparisonAction(), widgetDeleteAction(widget)] : []),
     { label: "ゲート階層をコピー", run: () => copyGateBranch(g, targetSampleId ?? g.sampleId, "copy") },
     { label: "ゲート階層を切り取り", run: () => copyGateBranch(g, targetSampleId ?? g.sampleId, "cut") },
     ...(gateClipboard ? [{
@@ -2895,23 +2994,29 @@ async function exportPlot(c: WorksheetPlot, format: "pdf" | "svg") {
 function on(id: string, fn: () => void) {
   document.getElementById(id)?.addEventListener("click", fn);
 }
-async function startNewAnalysis() {
+async function closeAnalysis() {
   if (operation) {
-    message("処理中のため、新しい解析を開始できません。完了後にもう一度お試しください。", true);
+    message("ファイル処理が終わってから解析を閉じてください。", true);
     return;
   }
-  if (dirty || project.samples.length || project.gates.length || projectPath) {
-    const prompt = `現在の解析を閉じて、新しい空の解析を開始しますか？${dirty ? "未保存の変更は破棄されます。" : ""}`;
+  if (dirty) {
+    const prompt = "現在の解析に未保存の変更があります。保存せずに解析を閉じますか？";
     const proceed = isTauri()
-      ? await confirm(prompt, { title: "新しい解析" })
+      ? await confirm(prompt, { title: "解析を閉じる" })
       : window.confirm(prompt);
     if (!proceed) return;
   }
+  resetWorkspace();
+  render();
+  message("解析を閉じました。");
+}
+function resetWorkspace(next = migrate({ schema: "flowdesk-r/1", name: "Untitled experiment", samples: [], gates: [], selectedGate: "root", notes: "", importWarnings: [] })) {
   jobs.invalidate();
   clearRecovery();
-  project = migrate({ schema: "flowdesk-r/1", name: "Untitled experiment", samples: [], gates: [], selectedGate: "root", notes: "", importWarnings: [] });
+  project = next;
   projectPath = null;
-  sampleId = "";
+  currentRecent = undefined;
+  sampleId = next.samples.find(s => s.id === next.activeSampleId)?.id ?? next.samples[0]?.id ?? "";
   activeCard = "";
   selectedGate = "";
   focusedCard = "";
@@ -2934,8 +3039,6 @@ async function startNewAnalysis() {
   populationSearch = "";
   printLayoutMode = false;
   data = { plots: {}, stats: {}, errors: {}, workerPid: data.workerPid };
-  render();
-  message("新しい解析を開始しました。FCSまたはDIVAデータを読み込んでください。");
 }
 async function deleteWorksheet(id: string) {
   const current = project.worksheets!.find((item) => item.id === id);
@@ -3018,13 +3121,17 @@ function wire() {
         changed();
       }),
   );
-  on("new-analysis", () => void startNewAnalysis());
+  on("new-analysis", () => void closeAnalysis());
+  const startDiva = () => void importData("folder", true);
+  on("home-diva", startDiva);
+  on("start-diva", startDiva);
   on("import", () => void importData("fcs"));
   on("folder", () => void importData("folder"));
   on("diva", () => void importData("diva"));
   on("load", () => void loadProject());
+  on("home-load", () => void loadProject());
   on("save", () => void saveProject());
-  on("save-from-menu", () => void saveProject());
+  on("save-as", () => void saveProject(true));
   on("pdf", () => void exportPdf(true));
   on("report", () => void exportPdf(false));
   on("toggle-left-sidebar", () => {
@@ -3131,8 +3238,14 @@ function wire() {
   document.querySelectorAll<HTMLButtonElement>("[data-apply-diva-comp]").forEach((button) => {
     button.onclick = () => applyDivaCompensationFromWidget(button.dataset.applyDivaComp!);
   });
-  on("template", () => void saveWorksheetTemplate());
-  on("apply-template", () => void applyTemplateFromFile());
+  on("template", () => {
+    document.querySelector<HTMLDetailsElement>(".worksheet-actions-menu")!.open = false;
+    void saveWorksheetTemplate();
+  });
+  on("apply-template", () => {
+    document.querySelector<HTMLDetailsElement>(".worksheet-actions-menu")!.open = false;
+    void applyTemplateFromFile();
+  });
   on("toggle-print-layout", () => {
     printLayoutMode = !printLayoutMode;
     document.querySelector(".board")?.classList.toggle("print-layout-mode", printLayoutMode);
@@ -3143,7 +3256,12 @@ function wire() {
   });
   on("csv", () => void exportStatistics());
   on("batch", batchGates);
-  on("batch-plots-sheet", () => batchWorksheetItemsToSamples());
+  const comparison = comparisonAction();
+  const comparisonButton = document.querySelector<HTMLButtonElement>("#batch-plots-sheet")!;
+  if (worksheetMode() === "global") comparisonButton.textContent = comparison.label;
+  comparisonButton.title = comparison.label;
+  comparisonButton.disabled = !!comparison.disabled;
+  on("batch-plots-sheet", comparison.run);
   on("undo", () => undo(false));
   on("redo", () => undo(true));
   on("add-plot", () => addPlot());
@@ -3323,6 +3441,7 @@ function wire() {
     (el) => {
       (el.onclick = () => {
         project.activeWorksheet = el.dataset.sheet!;
+        rememberView();
         activeCard = sheet().plots[0]?.id ?? "";
         selectedCards.clear();
         selectedGate = "";
@@ -3669,7 +3788,7 @@ function wire() {
       }
       if (el.dataset.pop === "root") {
         const actions = rootPopulationActions(targetSampleId);
-        if (sourceWidget) actions.push({ label: "Normal: 選択項目を他サンプルへ展開…", disabled: worksheetMode() !== "normal", run: () => batchWorksheetItemsToSamples() }, widgetDeleteAction(sourceWidget));
+        if (sourceWidget) actions.push(comparisonAction(), widgetDeleteAction(sourceWidget));
         if (actions.length) {
           contextMenu(e.clientX, e.clientY, "All events", actions);
           return;
@@ -3685,11 +3804,7 @@ function wire() {
     prepareWidgetContextSelection(widget);
     contextMenu(e.clientX, e.clientY, isStatisticsWidget(widget) ? "Population statistics" : "Compensation", [
       widgetDeleteAction(widget),
-      {
-        label: "Normal: 選択項目を他サンプルへ展開…",
-        disabled: worksheetMode() !== "normal",
-        run: () => batchWorksheetItemsToSamples(),
-      },
+      comparisonAction(),
     ]);
   };
   document
@@ -4145,6 +4260,7 @@ function undo(redo: boolean) {
   const from = redo ? future : history,
     to = redo ? history : future;
   if (!from.length) return;
+  editRevision++;
   to.push(clone());
   project = migrate(from.pop()!);
   if (!sample()) sampleId = project.samples[0]?.id ?? "";
@@ -4152,12 +4268,12 @@ function undo(redo: boolean) {
   dirty = true;
   changed();
 }
-async function runOperation(label: string, fn: () => Promise<void>) {
+async function runOperation(label: string, fn: () => Promise<void>, interruptAnalysis = true) {
   if (operation) {
     message("ファイル処理の完了を待ってください。");
     return;
   }
-  jobs.invalidate();
+  if (interruptAnalysis) jobs.invalidate();
   operation = true;
   message(label);
   try {
@@ -4246,7 +4362,34 @@ function chooseDivaWorksheets(worksheets: Worksheet[], gates: Gate[]): Promise<S
     dialog.showModal();
   });
 }
-async function importData(source: "fcs" | "folder" | "diva") {
+type ImportMode = "full" | "fresh" | "samples";
+async function chooseImportMode(manifest: SourceManifest, startNew: boolean): Promise<ImportMode | null> {
+  const identity = { xml: manifest.xml, hashes: [...new Set(manifest.fcs.map(f => f.md5))] };
+  const matches = (p: ReturnType<typeof projectSources>) => p.some(s => sameExperiment(s, identity));
+  const currentMatch = project.samples.length > 0 && matches(projectSources(project));
+  const recent = recentAnalyses().filter(r => matches(r.sources) && (!projectPath || pathKey(r.path) !== pathKey(projectPath)));
+  if (!recent.length && (startNew ? !currentMatch : !project.samples.length)) return "full";
+  const resumes = recent.map(r => ({ value: r.path, label: "解析を再開 · " + r.name, detail: recentDetail(r) + " ／ " + r.path }));
+  const append = { value: "samples", label: "新しいサンプルだけ追加", detail: "現在の解析「" + project.name + "」のゲート・軸・Compensation・配置を保持します。" };
+  const refresh = { value: "full", label: "DIVAの設定を再取り込み", detail: "選択したシートのDIVAゲートと軸設定を読み直します。手で調整したゲートと軸は更新されます。" };
+  const choices: WorkflowChoice[] = [];
+  if (currentMatch) choices.push(startNew
+    ? { value: "continue", label: "現在の解析を続ける", detail: project.name }
+    : append);
+  choices.push(...resumes);
+  if (!startNew && project.samples.length && !currentMatch) choices.push(append);
+  if (!startNew && project.samples.length && manifest.xml.length) choices.push(refresh);
+  choices.push({ value: "fresh", label: "同じデータで別の解析を始める", detail: "新しいプロジェクトに取り込みます。" });
+  const picked = await chooseWorkflow(currentMatch ? "現在の解析に取り込んだ実験です" :
+    recent.length ? "この実験には保存済みの解析があります" : "現在の解析への取り込み方法", choices);
+  if (picked === "samples" || picked === "full") return picked;
+  if (picked === "fresh") return "fresh";
+  if (picked === "continue") message("現在の解析を続けます。");
+  else if (picked) await openSavedAnalysis(picked, manifest);
+  else message("取り込みをキャンセルしました。");
+  return null;
+}
+async function importData(source: "fcs" | "folder" | "diva", startNew = false) {
   const isFolder = source === "folder";
   const paths = await open({
     directory: isFolder,
@@ -4266,16 +4409,41 @@ async function importData(source: "fcs" | "folder" | "diva") {
         ? "FCS / DIVAフォルダを読み込み中…"
         : "FCSを読み込み中…";
   await runOperation(label, async () => {
-    const hadNoSamples = project.samples.length === 0;
-    const r = await rpc<{
-      samples: Sample[];
-      warnings: string[];
-      divaMetadata: Project["divaMetadata"];
-      divaGates?: Gate[];
-      divaWorksheets?: Worksheet[];
-      divaCompensations?: DivaCompensation[];
-      divaActiveWorksheet?: string | null;
-    }>("import", { paths: Array.isArray(paths) ? paths : [paths] });
+    const selectedPaths = Array.isArray(paths) ? paths : [paths];
+    let mode: ImportMode = "full";
+    let onlyPaths: string[] | undefined;
+    let manifest: SourceManifest | undefined;
+    if (source !== "fcs" && (project.samples.length || recentAnalyses().length)) {
+      manifest = await rpc<SourceManifest>("inspect_source", { paths: selectedPaths });
+      if (!manifest.fcs.length) throw new Error("選んだ場所に読み込めるFCSファイルがありません。");
+      const choice = await chooseImportMode(manifest, startNew);
+      if (!choice) return;
+      mode = choice;
+      if (mode === "samples") {
+        const identity = { xml: manifest.xml, hashes: [...new Set(manifest.fcs.map(f => f.md5))] };
+        onlyPaths = newSourceFiles(manifest.fcs, project.samples, projectSources(project).some(s => sameExperiment(s, identity))).map(f => f.path);
+        if (!onlyPaths.length) {
+          message("新しいサンプルはありません。現在のゲート・軸・Compensationを保持しました。");
+          return;
+        }
+      }
+    }
+    const r = await rpc<DivaImport>("import", { paths: selectedPaths, onlyPaths });
+    const identity = identifyProject(r);
+    if (mode === "samples") {
+      if (manifest) identity.hashes = [...new Set(manifest.fcs.map(f => f.md5))];
+      remember();
+      project.experimentSources ??= projectSources(project);
+      trackSource(project, identity);
+      for (const s of r.samples) project.samples.push({ ...s, id: uid(), importOrder: nextSampleImportOrder() });
+      project.importWarnings.push(...r.warnings);
+      sortSamples(project.sampleSort ?? "import");
+      changed();
+      message(`新しいサンプルを ${r.samples.length} 件追加しました。現在のゲート・軸・Compensationを保持しました。`);
+      return;
+    }
+    if (!startNew && mode === "full" && project.samples.length && projectSources(project).some(s => sameExperiment(s, identity)))
+      reconcileDivaRevision(project, r);
     if (r.divaWorksheets?.length) {
       const selectedIds = await chooseDivaWorksheets(r.divaWorksheets, r.divaGates ?? []);
       if (!selectedIds) {
@@ -4296,6 +4464,18 @@ async function importData(source: "fcs" | "folder" | "diva") {
       if (!selectedWorksheets.some((item) => item.id === r.divaActiveWorksheet)) {
         r.divaActiveWorksheet = selectedWorksheets[0]?.id ?? null;
       }
+    }
+    if (startNew || mode === "fresh") {
+      if (!(await mayReplaceProject())) { message("現在の解析を続けます。"); return; }
+      resetWorkspace();
+    }
+    const hadNoSamples = project.samples.length === 0;
+    remember();
+    if (!hadNoSamples) project.experimentSources ??= projectSources(project);
+    trackSource(project, identity);
+    if (hadNoSamples && project.name === "Untitled experiment") {
+      const name = r.divaMetadata?.flatMap(m => m.experiments)[0] || (isFolder ? selectedPaths[0].split(/[\\/]/).filter(Boolean).pop() : "");
+      if (name) project.name = name + (mode === "fresh" ? " 別解析" : "");
     }
     if (r.divaWorksheets?.length || r.divaGates?.length) {
       const importedAxes = new Map<string, Axis>();
@@ -4323,7 +4503,6 @@ async function importData(source: "fcs" | "folder" | "diva") {
         ];
       }
     }
-    remember();
     const oldSampleKeys = new Set(
       project.samples.map((old) => (old.path ?? "") + "|" + (old.md5 ?? "")),
     );
@@ -4352,13 +4531,10 @@ async function importData(source: "fcs" | "folder" | "diva") {
     }
     sortSamples(project.sampleSort ?? "import");
 
-    const priorDivaPaths = new Set(
-      (project.divaMetadata ?? [])
+    const importedPaths = new Set(
+      (r.divaMetadata ?? [])
         .map((entry) => entry.sourcePath)
-        .filter((value): value is string => !!value),
-    );
-    const freshMetadata = (r.divaMetadata ?? []).filter(
-      (entry) => !entry.sourcePath || !priorDivaPaths.has(entry.sourcePath),
+        .filter((value): value is string => !!value).map(pathKey),
     );
     const freshGates: Gate[] = [];
     let refreshedGates = 0;
@@ -4371,9 +4547,12 @@ async function importData(source: "fcs" | "folder" | "diva") {
       if (existing.divaSourceId && existing.divaSourceId === importedGate.divaSourceId) {
         const color = existing.color;
         const scope = existing.scope;
+        const owner = existing.sampleId;
         Object.assign(existing, structuredClone(importedGate));
         existing.color = color ?? importedGate.color ?? populationPalette[project.gates.indexOf(existing) % populationPalette.length];
         existing.scope = scope ?? importedGate.scope;
+        if (scope === "sample") existing.sampleId = owner;
+        existing.edgeExtent = importedGate.edgeExtent;
         refreshedGates++;
       }
     }
@@ -4393,7 +4572,7 @@ async function importData(source: "fcs" | "folder" | "diva") {
       if (existing.divaSourceId && existing.divaSourceId === importedSheet.divaSourceId) {
         for (const importedPlot of importedSheet.plots) {
           const plot = existing.plots.find((item) => item.id === importedPlot.id);
-          if (!plot) continue;
+          if (!plot) { existing.plots.push(structuredClone(importedPlot)); continue; }
           // Refresh DIVA's axis transform while retaining the user's layout and plot styling.
           plot.x = structuredClone(importedPlot.x);
           plot.y = structuredClone(importedPlot.y);
@@ -4402,7 +4581,8 @@ async function importData(source: "fcs" | "folder" | "diva") {
         ensureDivaWorksheetDefaults(existing);
         refreshedWorksheets++;
       }
-    }    if (
+    }
+    if (
       hadNoSamples &&
       freshWorksheets.length &&
       project.worksheets!.length === 1 &&
@@ -4423,9 +4603,10 @@ async function importData(source: "fcs" | "folder" | "diva") {
     }
     selectedCards.clear();
     project.importWarnings.push(...r.warnings);
-    project.divaMetadata = [...(project.divaMetadata ?? []), ...freshMetadata];
-    const priorDivaCompensationIds = new Set((project.divaCompensations ?? []).map((item) => item.id));
-    project.divaCompensations = [...(project.divaCompensations ?? []), ...(r.divaCompensations ?? []).filter((item) => !priorDivaCompensationIds.has(item.id))];
+    project.divaMetadata = [...(project.divaMetadata ?? []).filter(m => !m.sourcePath || !importedPaths.has(pathKey(m.sourcePath))), ...(r.divaMetadata ?? [])];
+    const presets = new Map((project.divaCompensations ?? []).map(item => [item.id, item]));
+    for (const item of r.divaCompensations ?? []) presets.set(item.id, item);
+    project.divaCompensations = [...presets.values()];
 
     if (!sheet().plots.length && sample()) {
       const c = newSamplePlot(sample()!, 0);
@@ -4443,22 +4624,32 @@ async function importData(source: "fcs" | "folder" | "diva") {
     } else {
       message(addedSamples + " サンプルを読み込みました。");
     }
-  });
+  }, false);
 }
-async function saveProject() {
-  const path = await save({
-    defaultPath: projectPath ?? `${project.name}.flowdesk-r.json`,
-    filters: [{ name: "FlowDaJo project", extensions: ["json"] }],
-  });
-  if (!path) return;
+async function saveProject(saveAs = false) {
   await runOperation("保存中…", async () => {
-    const snapshot = clone(),
-      serialized = JSON.stringify(snapshot);
+    const path = !saveAs && projectPath ? projectPath : await save({
+      defaultPath: projectPath ?? `${project.name.replace(/[<>:"/\\|?*]/g, "_")}.flowdesk-r.json`,
+      filters: [{ name: "FlowDaJo project", extensions: ["json"] }],
+    });
+    if (!path) { message("保存をキャンセルしました。"); return; }
+    // Include the resolved Global ranges in the saved worksheet, even on an immediate Ctrl+S.
+    await jobs.whenIdle();
+    const snapshot = clone();
+    const savedRevision = editRevision;
+    const savedSample = sampleId;
+    snapshot.activeSampleId = savedSample;
+    snapshot.savedAt = Date.now();
     await rpc("save", { path, project: snapshot });
     projectPath = path;
-    if (JSON.stringify(project) === serialized) { dirty = false; clearRecovery(); }
+    if (editRevision === savedRevision) { dirty = false; clearRecovery(); }
+    project.savedAt = snapshot.savedAt;
+    project.activeSampleId = savedSample;
     message("プロジェクトと全ワークシートを保存しました。");
-  });
+    storeRecent(describeAnalysis(snapshot, path, savedSample));
+    rememberView();
+    render();
+  }, false);
 }
 async function saveWorksheetTemplate() {
   const path = await save({
@@ -4789,34 +4980,37 @@ function printPreviewDialog(worksheet: boolean, options: PdfOptions): Promise<bo
   dialog.showModal();
   return previewResult;
 }
-async function loadProject() {
-  if (
-    dirty &&
-    !(await confirm("未保存の変更があります。保存せずに開きますか？", {
-      title: "FlowDaJo",
-    }))
-  )
-    return;
-  const path = await open({
-    multiple: false,
-    filters: [{ name: "FlowDaJo project", extensions: ["json"] }],
-  });
-  if (!path || Array.isArray(path)) return;
+async function mayReplaceProject() {
+  return !dirty || await confirm("現在の解析に未保存の変更があります。保存せずに切り替えますか？", { title: "FlowDaJo" });
+}
+async function openSavedAnalysis(path: string, manifest?: SourceManifest) {
+  if (!(await mayReplaceProject())) { message("現在の解析を続けます。"); return; }
+  const p = await rpc<Project & { relinked?: boolean }>("load", { path, sourceFiles: manifest?.fcs });
+  if (manifest && !projectSources(p).some(source => sameExperiment(source,
+    { xml: manifest.xml, hashes: [...new Set(manifest.fcs.map(f => f.md5))] }))) {
+    throw new Error("履歴の保存先には別の実験の解析があります。「保存した解析を開く」からファイルを確認してください。");
+  }
+  const relinked = !!p.relinked;
+  delete p.relinked;
+  const recent = recentAnalyses().find(r => pathKey(r.path) === pathKey(path));
+  if (recent && recent.savedAt === p.savedAt) {
+    if (p.worksheets?.some(w => w.id === recent.sheetId)) p.activeWorksheet = recent.sheetId;
+    if (p.samples.some(s => s.id === recent.sampleId)) p.activeSampleId = recent.sampleId;
+  }
+  resetWorkspace(migrate(p));
+  projectPath = path;
+  activeCard = sheet().plots[0]?.id ?? "";
+  dirty = relinked;
+  storeRecent(describeAnalysis(project, path, sampleId));
+  changed();
+  message(relinked ? "移動したFCSに再接続しました。保存すると新しい場所を記録します。" : "保存した解析を開きました。");
+}
+async function loadProject(recentPath?: string) {
   await runOperation("プロジェクトを開いています…", async () => {
-    const p = await rpc<Project>("load", { path });
-    jobs.invalidate();
-    project = migrate(p);
-    projectPath = path;
-    sampleId = p.samples[0]?.id ?? "";
-    activeCard = sheet().plots[0]?.id ?? "";
-    selectedGate = "";
-    history = [];
-    future = [];
-    data = { plots: {}, stats: {}, errors: {}, workerPid: data.workerPid };
-    dirty = false;
-    clearRecovery();
-    changed();
-  });
+    const path = recentPath ?? await open({ multiple: false, filters: [{ name: "FlowDaJo project", extensions: ["json"] }] });
+    if (typeof path === "string") await openSavedAnalysis(path);
+    else message("現在の解析を続けます。");
+  }, false);
 }
 async function exportPdf(worksheet: boolean) {
   const options = worksheet
@@ -5208,8 +5402,20 @@ function batchGates() {
     );
   });
 }
+document.addEventListener("pointerdown", event => {
+  document.querySelectorAll<HTMLDetailsElement>(".toolbar-menu[open]").forEach(menu => {
+    if (!menu.contains(event.target as Node)) menu.open = false;
+  });
+});
 document.addEventListener("keydown", (e) => {
   if (document.querySelector("dialog[open]")) return;
+  const menu = document.querySelector<HTMLDetailsElement>(".toolbar-menu[open]");
+  if (menu && e.key === "Escape") {
+    e.preventDefault();
+    menu.open = false;
+    menu.querySelector("summary")?.focus();
+    return;
+  }
   const editing = !!(e.target as Element).closest('input:not([type=checkbox]),textarea,select,[contenteditable]:not([contenteditable="false"])');
   if (!editing && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && !window.getSelection()?.toString()) {
     const target = selectedPlots()[0] ?? card();
@@ -5219,9 +5425,10 @@ document.addEventListener("keydown", (e) => {
       return;
     }
   }
-  if ((e.ctrlKey || e.metaKey) && e.key === "s") {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
     e.preventDefault();
-    void saveProject();
+    if (editing && document.activeElement instanceof HTMLElement) document.activeElement.blur();
+    if (!e.repeat) void saveProject(e.shiftKey);
   }
   if (
     !editing &&

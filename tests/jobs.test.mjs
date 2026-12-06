@@ -48,6 +48,11 @@ test("latest job coalesces rapid changes and never publishes stale results", asy
   await delay(180);
   assert.deepEqual(results, [3]);
   job.submit(6);
-  await delay(250);
+  await job.whenIdle();
+  assert.deepEqual(results, [3, 6]);
+  job.submit(7);
+  const waiting = job.whenIdle();
+  job.invalidate();
+  await waiting;
   assert.deepEqual(results, [3, 6]);
 });

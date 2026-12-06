@@ -9,7 +9,7 @@ const storage = mkdtempSync(join(tmpdir(), "flowdesk-browser-"));
 mkdirSync(resolve("artifacts"), { recursive: true });
 const worker = rWorker(storage);
 const server = await createServer({
-  server: { host: "127.0.0.1", port: 1420, strictPort: true },
+  server: { host: "127.0.0.1", port: 1420, strictPort: true, hmr: false, watch: null },
   plugins: [
     {
       name: "flowdesk-test-bridge",

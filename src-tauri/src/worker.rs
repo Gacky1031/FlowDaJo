@@ -117,6 +117,7 @@ pub fn call(script: PathBuf, storage: PathBuf, mut payload: Value) -> Result<Val
         "health",
         "demo",
         "import",
+        "inspect_source",
         "analyze",
         "worksheet",
         "axis_preview",

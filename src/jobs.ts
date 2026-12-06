@@ -3,6 +3,7 @@ export class LatestJob<T, R> {
   private revision = 0;
   private next?: { value: T; revision: number };
   private running = false;
+  private readonly idleWaiters = new Set<() => void>();
   private timer?: ReturnType<typeof setTimeout>;
   constructor(
     private work: (value: T) => Promise<R>,
@@ -21,6 +22,16 @@ export class LatestJob<T, R> {
     this.next = undefined;
     clearTimeout(this.timer);
     this.pending(false);
+    this.notifyIdle();
+  }
+  whenIdle(): Promise<void> {
+    if (!this.running && !this.next) return Promise.resolve();
+    return new Promise(resolve => this.idleWaiters.add(resolve));
+  }
+  private notifyIdle() {
+    if (this.running || this.next) return;
+    this.idleWaiters.forEach(resolve => resolve());
+    this.idleWaiters.clear();
   }
   private async drain() {
     if (this.running) return;
@@ -37,5 +48,6 @@ export class LatestJob<T, R> {
     }
     this.running = false;
     this.pending(false);
+    this.notifyIdle();
   }
 }

@@ -1,6 +1,6 @@
 import { test, expect } from "@playwright/test";
 import { resolve } from "node:path";
-import { clickToolbarAction, confirmStatisticsCsvOptions } from "./helpers";
+import { clickDemo, clickToolbarAction, confirmStatisticsCsvOptions } from "./helpers";
 
 for (const fallback of [false, true]) {
   test(`toolbar menus keep fixed dimensions and usable items (${fallback ? "older WebKit fallback" : "popover"})`, async ({ page, browserName }) => {
@@ -13,7 +13,9 @@ for (const fallback of [false, true]) {
     await page.setViewportSize({ width: 1080, height: 720 });
     await page.goto("/");
     await expect(page.locator(".status")).toContainText("起動完了");
-    for (const action of ["#apply-template", "#report"]) {
+    await clickDemo(page);
+    await expect(page.locator(".statistics")).toContainText("16,000");
+    for (const action of ["#load", "#report"]) {
       const menu = page.locator(`.toolbar-menu:has(${action})`);
       const panel = menu.locator(":scope > div");
       await expect(panel).toBeHidden();
@@ -32,8 +34,6 @@ for (const fallback of [false, true]) {
       await menu.locator("summary").click();
       await expect(panel).toBeHidden();
     }
-    await clickToolbarAction(page, "#demo");
-    await expect(page.locator(".statistics")).toContainText("16,000");
     await clickToolbarAction(page, "#csv");
     await confirmStatisticsCsvOptions(page);
     await expect(page.locator(".status")).toContainText("統計CSVを保存しました");

@@ -315,6 +315,7 @@ parse_diva_xml <- function(xml) {
   active_template <- xml2::xml_attr(config, "active_acquisition_template") %||% ""
   active_sheet <- xml2::xml_attr(config, "active_worksheet") %||% ""
   source_hash <- unname(tools::md5sum(xml))
+  metadata$md5 <- source_hash
   templates <- xml2::xml_find_all(experiment, "./acquisition_worksheets/worksheet_template")
   worksheets <- xml2::xml_find_all(config, "./worksheet")
   gates <- list(); imported_sheets <- list(); diva_compensations <- list(); warnings <- character()

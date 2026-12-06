@@ -106,16 +106,17 @@ test("a channel mismatch in one descendant does not disable a compatible global 
   await page.mouse.up();
   await expect(page.locator(".status")).not.toHaveClass(/pending/);
 
-  await page.getByText("ファイル ▾", { exact: true }).click();
   await page.locator("#save").click();
   await expect(page.locator(".status")).toContainText("保存しました");
   const workspace = JSON.parse(readFileSync("artifacts/ui-workspace.json", "utf8"));
   const targetSample = workspace.samples.find((item: { id: string }) => item.id === targetSampleId);
   targetSample.channels = targetSample.channels.filter((channel: { id: string }) => channel.id !== "FITC-A");
+  workspace.name = "Missing FITC-A in target sample";
   writeFileSync("artifacts/ui-workspace.json", JSON.stringify(workspace));
   const load = page.locator("#load");
   if (!(await load.isVisible())) await page.getByText("ファイル ▾", { exact: true }).click();
   await load.click();
+  await expect(page.locator("#experiment")).toHaveValue(workspace.name);
   await expect(page.locator(".statistics-widget")).not.toHaveClass(/stale/, { timeout: 60000 });
   await expect(page.locator(".status")).not.toHaveClass(/pending/);
 

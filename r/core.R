@@ -199,8 +199,8 @@ analyze <- function(p, sample_id, storage, include_internal = FALSE) {
   result
 }
 
-import_samples <- function(req) {
-  paths <- unlist(req$paths, use.names = FALSE); warnings <- character(); xmls <- character()
+source_files <- function(paths) {
+  xmls <- character()
   files <- character()
   for (path in paths) {
     if (dir.exists(path)) {
@@ -212,6 +212,27 @@ import_samples <- function(req) {
     } else files <- c(files, path)
   }
   xmls <- unique(xmls[file.exists(xmls)])
+  list(xmls = xmls, files = unique(normalizePath(files, winslash = "/", mustWork = TRUE)))
+}
+
+inspect_source <- function(req) {
+  paths <- source_files(unlist(req$paths, use.names = FALSE))
+  fingerprint <- function(files) {
+    if (!length(files)) return(list())
+    hashes <- tools::md5sum(files)
+    unname(Map(function(path, hash) list(path = normalizePath(path, winslash = "/"), md5 = unname(hash)),
+               files[!is.na(hashes)], hashes[!is.na(hashes)]))
+  }
+  list(xml = fingerprint(paths$xmls), fcs = fingerprint(paths$files))
+}
+
+import_samples <- function(req) {
+  paths <- source_files(unlist(req$paths, use.names = FALSE))
+  xmls <- paths$xmls; files <- paths$files; warnings <- character()
+  if (!is.null(req$onlyPaths)) {
+    selected <- normalizePath(unlist(req$onlyPaths, use.names = FALSE), winslash = "/", mustWork = TRUE)
+    files <- files[files %in% selected]
+  }
   diva_imports <- list()
   for (xml in xmls) {
     tryCatch({
@@ -220,7 +241,6 @@ import_samples <- function(req) {
       if (length(imported$warnings)) warnings <- c(warnings, imported$warnings)
     }, error = function(e) { warnings <<- c(warnings, paste(basename(xml), conditionMessage(e))) })
   }
-  files <- unique(normalizePath(files, winslash = "/", mustWork = TRUE))
   if (!length(files)) fail("No FCS files found")
   diva_order <- character()
   for (diva in diva_imports) for (entry in diva$sampleSettings) {
@@ -340,6 +360,7 @@ dispatch <- function(req) {
     health = version_info(),
     demo = { f <- demo_frame(); list(samples = list(describe_sample(list(id = "demo-42", kind = "demo", name = "Demo · 3 populations", seed = 42L), f)), warnings = list("Synthetic demo data, not experimental measurements.")) },
     import = import_samples(req),
+    inspect_source = inspect_source(req),
     analyze = analyze(req$project, req$sampleId, req$storage),
     pdf = export_pdf(check_project(req$project), req$storage, req$path),
     save_template = {
@@ -365,12 +386,26 @@ dispatch <- function(req) {
       tmp <- tempfile(tmpdir = dirname(req$path))
       on.exit(if(file.exists(tmp)) unlink(tmp), add = TRUE)
       jsonlite::write_json(p, tmp, auto_unbox = TRUE, null = "null", pretty = TRUE, digits = 16)
-      if (!file.copy(tmp, req$path, overwrite = TRUE)) fail("Cannot save project")
+      if (!file.rename(tmp, req$path)) fail("Cannot replace project file. Check its permissions or close other editors.")
       list(path = req$path)
     },
     load = {
       p <- check_project(jsonlite::read_json(req$path, simplifyVector = FALSE))
-      for (s in p$samples) read_frame(s, req$storage)
+      p$savedAt <- p$savedAt %||% round(as.numeric(file.mtime(req$path)) * 1000)
+      for (i in seq_along(p$samples)) {
+        s <- p$samples[[i]]
+        if (identical(s$kind, "fcs") && !file.exists(s$path) && length(req$sourceFiles)) {
+          matches <- Filter(function(f) identical(f$md5, s$md5), req$sourceFiles)
+          named <- Filter(function(f) identical(basename(f$path), basename(s$path)), matches)
+          if (length(named) == 1L) matches <- named
+          if (length(matches) == 1L) {
+            s$path <- matches[[1]]$path
+            p$samples[[i]] <- s
+            p$relinked <- TRUE
+          }
+        }
+        read_frame(s, req$storage)
+      }
       p
     }, fail("Unknown action")
   )

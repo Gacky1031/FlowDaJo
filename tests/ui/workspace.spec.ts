@@ -953,16 +953,17 @@ test("toolbar dropdowns hide until opened and their items remain clickable", asy
     const target = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
     return box.top >= 0 && box.bottom <= window.innerHeight && button.contains(target);
   });
-  const fileMenu = page.locator('.toolbar-menu:has(#demo)');
+  const fileMenu = page.locator('.toolbar-menu:has(#load)');
   const fileItems = fileMenu.locator(":scope > div");
   await expect(fileItems).toBeHidden();
   await fileMenu.locator("summary").click();
   await expect(fileItems).toBeVisible();
   await expect(fileItems).toHaveJSProperty("popover", "manual");
   expect(await fileItems.evaluate((panel) => panel.matches(":popover-open"))).toBe(true);
-  expect(await visibleWithoutScrolling("#apply-template")).toBe(true);
-  await page.locator("#demo").click();
+  expect(await visibleWithoutScrolling("#load")).toBe(true);
+  await page.keyboard.press("Escape");
   await expect(fileMenu).not.toHaveAttribute("open", "");
+  await clickDemo(page);
   await expect(page.locator(".statistics")).toContainText("16,000");
 
   const outputMenu = page.locator('.toolbar-menu:has(#csv)');

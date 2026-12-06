@@ -37,6 +37,21 @@ test("global gate applies to every sample",{
 })
 test("zero parent percentage is null",{g<-list(id="zero",name="Empty",sampleId="demo-42",parent="root",type="rectangle",x=axis_default("FSC-A"),y=axis_default("SSC-A"),bounds=list(-10,-5,-10,-5));child<-g;child$id<-"child";child$parent<-"zero";q<-p;q$gates<-list(g,child);a<-analyze(q,"demo-42",storage);stopifnot(is.null(a$stats[[3]]$percentParent),a$stats[[3]]$count==0)})
 path<-file.path(storage,"demo.fcs");write.FCS(demo_frame(),path)
+test("moved FCS paths relink by verified contents on DIVA resume", {
+  folder <- file.path(storage, "relocated"); dir.create(folder)
+  dest <- file.path(folder, "tube.fcs"); file.copy(path, dest)
+  manifest <- inspect_source(list(paths = list(folder)))
+  old <- list(id = "old", kind = "fcs", path = file.path(storage,"missing","tube.fcs"), md5 = manifest$fcs[[1]]$md5)
+  project_path <- file.path(storage, "relocated-project.json")
+  p <- list(schema = "flowdesk-r/1", samples = list(old), gates = list())
+  dispatch(list(action="save", storage=storage, path=project_path, project=p))
+  args <- list(action="load", storage=storage, path=project_path, sourceFiles=manifest$fcs)
+  loaded <- dispatch(args)
+  stopifnot(isTRUE(loaded$relinked), identical(loaded$samples[[1]]$path, normalizePath(dest,winslash="/")),
+            is.numeric(loaded$savedAt), identical(jsonlite::read_json(project_path)$samples[[1]]$path, old$path))
+  args$sourceFiles[[1]]$md5 <- "different"
+  errors(dispatch(args), "missing")
+})
 test("flowCore FCS import",{i<-import_samples(list(paths=list(path),storage=storage));stopifnot(i$samples[[1]]$events==16000,identical(unname(vapply(i$samples[[1]]$channels,`[[`,"","id")),unname(colnames(exprs(demo_frame())))));p$samples<-i$samples})
 test("project save/load roundtrip",{file<-file.path(storage,"project.json");dispatch(list(action="save",project=p,path=file,storage=storage));restored<-dispatch(list(action="load",path=file,storage=storage));stopifnot(identical(restored$samples[[1]]$md5,p$samples[[1]]$md5))})
 test("changed source rejected even with cache",{cat("changed",file=path,append=TRUE);errors(read_frame(p$samples[[1]],storage),"changed")})

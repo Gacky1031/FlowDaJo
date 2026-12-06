@@ -74,13 +74,16 @@ export interface Gate {
 export interface Project {
   schema: "flowdesk-r/1";
   name: string;
+  activeSampleId?: string;
+  savedAt?: number;
+  experimentSources?: import("./project-history").ExperimentIdentity[];
   samples: Sample[];
   sampleSort?: "import" | "name" | "manual";
   gates: Gate[];
   selectedGate: string;
   notes: string;
   importWarnings: string[];
-  divaMetadata?: { file: string; sourcePath?: string; experiments: string[]; version?: string; worksheets?: string[]; importedGateCount?: number; importedPlotCount?: number; importedCompensationCount?: number }[];
+  divaMetadata?: { file: string; sourcePath?: string; md5?: string; stableId?: string; aliases?: Record<string, string>; experiments: string[]; version?: string; worksheets?: string[]; importedGateCount?: number; importedPlotCount?: number; importedCompensationCount?: number }[];
   divaCompensations?: DivaCompensation[];
   /** Per-channel axis defaults imported from FACSDiva worksheets. */
   divaAxisDefaults?: Axis[];
