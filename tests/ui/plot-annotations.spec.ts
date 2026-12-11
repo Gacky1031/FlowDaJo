@@ -7,7 +7,19 @@ test("plot title, axis titles and ticks can be hidden and restored from plot set
   await expect(page.locator(".statistics")).toContainText("16,000", { timeout: 30_000 });
   await expect(page.locator(".status")).not.toHaveClass(/pending/);
   const stage = page.locator(".plot-stage").first();
-  const pixels = () => stage.locator("canvas").evaluate((canvas: HTMLCanvasElement) => canvas.toDataURL());
+  const pixels = () => stage.locator("canvas").evaluate((canvas: HTMLCanvasElement) => {
+    const copy = document.createElement("canvas");
+    copy.width = canvas.width;
+    copy.height = canvas.height;
+    const ctx = copy.getContext("2d")!;
+    ctx.drawImage(canvas, 0, 0);
+    // Compare the annotations independently of antialiasing at overlapping points.
+    const clip = canvas.parentElement!.querySelector("clipPath rect")!;
+    const ratio = canvas.width / canvas.clientWidth;
+    const [x, y, width, height] = ["x", "y", "width", "height"].map((name) => Number(clip.getAttribute(name)) * ratio);
+    ctx.clearRect(Math.floor(x), Math.floor(y), Math.ceil(width) + 1, Math.ceil(height) + 1);
+    return copy.toDataURL();
+  });
   const initial = await pixels();
   await expect(stage.locator(".axis-x")).toBeVisible();
   await expect(stage.locator(".axis-y")).toBeVisible();

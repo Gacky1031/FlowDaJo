@@ -55,6 +55,8 @@ const plot = z.object({
   left: z.number().nonnegative().default(24), top: z.number().nonnegative().default(24),
   width: z.number().min(280).default(344), height: z.number().min(270).default(314),
   dotSize: z.number().min(0.5).max(8).optional(), dotOpacity: z.number().min(0.05).max(1).optional(),
+  dotPercent: z.number().min(0).max(100).optional(),
+  zoomRegion: z.object({ x: axis, y: axis.optional() }).optional(),
   bins: z.number().int().min(16).max(256).optional(),
   histogramNormalize: z.enum(["count","percent","mode"]).optional(),
   color: z.string().regex(/^#[0-9a-fA-F]{6}$/).optional()

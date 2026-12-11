@@ -7,6 +7,7 @@ import type {
   Project,
   Sample,
   WorksheetPlot,
+  PlotZoomRegion,
   WorksheetData,
   WorksheetResult,
   WorksheetMode,
@@ -580,6 +581,22 @@ function displayRange(value: unknown): DisplayRange | undefined {
 function sameDisplayRange(a: DisplayRange | undefined, b: DisplayRange) {
   return !!a && a[0] === b[0] && a[1] === b[1];
 }
+function activePlotZoom(plot: WorksheetPlot) {
+  const zoom = plot.zoomRegion;
+  if (!zoom || !!zoom.y === oneDimensional(plot)) return;
+  const matches = (value: PlotZoomRegion["x"], axis: Axis) =>
+    axisKey(value) === axisKey(axis) && !!displayRange([value.min, value.max]);
+  return zoom.x && matches(zoom.x, plot.x) && (!zoom.y || matches(zoom.y, plot.y)) ? zoom : undefined;
+}
+function zoomMatches(plot: WorksheetPlot, result: WorksheetData) {
+  const a = activePlotZoom(plot), b = result.zoomRegion;
+  const close = (x?: number, y?: number) => x === y ||
+    (x !== undefined && y !== undefined && Math.abs(x - y) <= 1e-11 * Math.max(1, Math.abs(x), Math.abs(y)));
+  return a && b
+    ? close(a.x.min, b.x.min) && close(a.x.max, b.x.max) &&
+      close(a.y?.min, b.y?.min) && close(a.y?.max, b.y?.max)
+    : !a && !b;
+}
 function axisIsAuto(a: WorksheetPlot["x"]) {
   return a.autoRange === true || (a.min === undefined && a.max === undefined);
 }
@@ -597,7 +614,7 @@ function synchronizeAxisRanges(result: WorksheetResult) {
       if (!d) continue;
       for (const side of ["x", "y"] as const) {
         if (side === "y" && oneDimensional(plot)) continue;
-        const range = displayRange(side === "x" ? d.xRange : d.yRange);
+        const range = displayRange(side === "x" ? d.baseXRange ?? d.xRange : d.baseYRange ?? d.yRange);
         if (!range) continue;
         const axisValue = plot[side];
         if (!currentRange(axisValue)) {
@@ -824,6 +841,9 @@ function analyze() {
   });
 }
 function changed(calculate = true) {
+  for (const plot of sheet().plots) {
+    if (plot.zoomRegion && !activePlotZoom(plot)) delete plot.zoomRegion;
+  }
   render();
   if (calculate) analyze();
   else statusBar();
@@ -1213,14 +1233,16 @@ function render() {
     ["ellipse", "楕円"],
     ["range", "範囲"],
     ["quadrant", "四分割"],
+    ["zoom-region", "範囲拡大"],
   ]
     .map(
       ([id, label]) =>
-        `<button data-tool="${id}" class="${tool === id ? "active" : ""}">${label}</button>`,
+        `<button data-tool="${id}" class="${tool === id ? "active" : ""}" aria-pressed="${tool === id}">${label}</button>`,
     )
     .join(
       "",
     )}</div><div class="gate-scope" aria-label="分画の適用範囲"><span>新規分画:</span><button type="button" data-gate-scope="sample" class="${gateScopeMode === "sample" ? "active" : ""}" title="選択中のサンプルだけに適用">個別適用</button><button type="button" data-gate-scope="global" class="${gateScopeMode === "global" ? "active" : ""}" title="全サンプルに適用">全体適用</button></div><div class="gate-filter" aria-label="分画表示"><span>分画:</span><button type="button" data-gate-filter="all" class="${gateFilter === "all" ? "active" : ""}">すべて</button><button type="button" data-gate-filter="global" class="${gateFilter === "global" ? "active" : ""}">Global</button><button type="button" data-gate-filter="sample" class="${gateFilter === "sample" ? "active" : ""}">個別</button></div></div><div class="viewport"><div class="board" style="width:${boardWidth}px;height:${boardHeight}px">${printPages.map(printPageMarkup).join("")}${sheet().plots.map(plotCard).join("")}${statisticsWidgets.map(statisticsWidget).join("")}${compensationWidgets.map(compensationWidget).join("")}${!sheet().plots.length && !widgets.length ? '<div class="empty"><h1>' + (worksheetMode() === "normal" ? "Normal sheet" : "Global worksheet") + '</h1><p>' + (worksheetMode() === "normal" ? "複数サンプルの分画プロットを並べて比較できます。" : "選択中の1サンプルを共通軸で解析します。") + '<br>左の集団をドラッグ、または「＋ Plot」で始めます。</p></div>' : ""}</div></div></main></div><footer></footer>`;
+  app.classList.toggle("plot-zoom-tool", tool === "zoom-region");
   document.getElementById("add-print-page")!.insertAdjacentHTML("beforebegin", `<button id="toggle-print-layout" type="button" class="${printLayoutMode ? "active" : ""}" aria-pressed="${printLayoutMode}">${printLayoutMode ? "印刷枠を編集中" : "印刷枠を編集"}</button>`);
   document.getElementById("zoom-reset")!.insertAdjacentHTML("afterend", '<button id="zoom-fit" type="button" title="ワークシートの全項目を表示">全体</button><button id="zoom-selection" type="button" title="選択した項目を画面に表示">選択</button>');
   const toolbar = document.querySelector<HTMLElement>(".toolbar")!;
@@ -1311,6 +1333,11 @@ function decorateSampleOrder() {
     sampleButton.parentElement?.append(controls);
   });
 }
+function displayedPlotStyle(plot: WorksheetPlot, data: WorksheetData) {
+  const gate = data.gateId === "root" ? undefined
+    : project.gates.find((g) => g.id === data.gateId && gateAppliesToSample(g, data.sampleId));
+  return { ...plot, color: gate?.color ?? plot.color };
+}
 function paint() {
   if (gesture) return;
   document.querySelectorAll<HTMLElement>("#tree .population[data-pop]").forEach((row) => {
@@ -1335,6 +1362,8 @@ function paint() {
       result &&
       result.sampleId === cardSample(c)?.id &&
       result.mode === c.mode &&
+      zoomMatches(c, result) &&
+      Math.abs((c.dotPercent ?? 100) - (result.dotPercent ?? 100)) <= 1e-10 &&
       result.gateId === resolveGate(project, c.population, result.sampleId) &&
       (["x", "y"] as const).every(
         (k) =>
@@ -1349,8 +1378,7 @@ function paint() {
     error.hidden = !!d && !err;
     stage.classList.toggle("invalid", !!err || !d);
     if (d && !err) {
-      const displayedGate = d.gateId === "root" ? undefined : project.gates.find((g) => g.id === d.gateId && gateAppliesToSample(g, d.sampleId));
-      draw(stage, d, { ...c, color: displayedGate?.color ?? c.color });
+      draw(stage, d, displayedPlotStyle(c, d));
       overlay(
         stage,
         d,
@@ -1376,6 +1404,7 @@ function paint() {
         drill: (g) => drillInto(c, g),
         context: (e, hits) => openPlotMenu(c, e, hits),
         commit: commitGate,
+        zoom: zoomPlotRegion,
         moveLabel: (plot, id, position) => {
           remember();
           plot.gateLabelPositions = { ...plot.gateLabelPositions, [id]: position };
@@ -1400,6 +1429,34 @@ function activate(id: string) {
     .forEach((el) => el.classList.toggle("active", el.dataset.card === id));
   syncCompensationPlotFocus();
   refreshInspector();
+}
+function setPlotTool(nextTool: string) {
+  tool = nextTool;
+  app.classList.toggle("plot-zoom-tool", tool === "zoom-region");
+  document.querySelectorAll<HTMLButtonElement>("[data-tool]").forEach((button) => {
+    const active = button.dataset.tool === tool;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+  if (tool === "zoom-region") message("プロット内をドラッグして拡大します。Escで取消。");
+  else if (tool === "select") message("ゲートの線をドラッグで移動、白い頂点で形を編集します。");
+  else if (tool === "polygon") message("クリックで頂点、ダブルクリックで確定、Escで取消。");
+  else message("プロット上でゲートを作成します。");
+}
+function zoomPlotRegion(plot: WorksheetPlot, x: DisplayRange, y?: DisplayRange) {
+  remember();
+  plot.zoomRegion = {
+    x: { ...plot.x, min: x[0], max: x[1] },
+    ...(y ? { y: { ...plot.y, min: y[0], max: y[1] } } : {}),
+  };
+  activeCard = plot.id;
+  tool = "select";
+  changed();
+}
+function resetPlotZoom(plot: WorksheetPlot) {
+  remember();
+  delete plot.zoomRegion;
+  changed();
 }
 function syncCompensationPlotFocus() {
   document.querySelectorAll<HTMLInputElement>("[data-comp-matrix]").forEach((input) => input.classList.remove("comp-plot-linked"));
@@ -1880,8 +1937,20 @@ function commitGate(
   };
   const low = existing ? projectGatePoint(existing, d, [d.xRange[0], d.yRange[0]], true) : [d.xRange[0], d.yRange[0]];
   const high = existing ? projectGatePoint(existing, d, [d.xRange[1], d.yRange[1]], true) : [d.xRange[1], d.yRange[1]];
-  detect(xCoordinates, [low[0], high[0]], "xMin", "xMax");
-  detect(yCoordinates, [low[1], high[1]], "yMin", "yMax");
+  if (!d.zoomRegion) {
+    detect(xCoordinates, [low[0], high[0]], "xMin", "xMax");
+    detect(yCoordinates, [low[1], high[1]], "yMin", "yMax");
+  } else {
+    // A zoom boundary clips the view. Only keep existing outlier inclusion
+    // when the corresponding gate edge did not move.
+    for (const [key, values, edge] of [
+      ["xMin", xCoordinates, Math.min], ["xMax", xCoordinates, Math.max],
+      ["yMin", yCoordinates, Math.min], ["yMax", yCoordinates, Math.max],
+    ] as const) {
+      const previous = existing?.edgeExtent?.[key];
+      if (previous !== undefined && values?.length && edge(...values) === previous) extent[key] = previous;
+    }
+  }
   if (existing) {
     const g = project.gates.find((g) => g.id === existing.id)!;
     Object.assign(g, shape);
@@ -2749,7 +2818,7 @@ function comparisonAction(): MenuAction {
     ? { label: "比較用のNormalシートに追加…", disabled: !sample(), run: () => void copyToNormalSheet() }
     : { label: "Normal: 選択項目を他サンプルへ展開…", run: batchWorksheetItemsToSamples };
 }
-function plotSettingsActions(): MenuAction[] {
+function plotSettingsActions(plot: WorksheetPlot): MenuAction[] {
   const targets = selectedPlots();
   const prefix = targets.length > 1 ? `選択した${targets.length}プロットの` : "";
   const hasGateChoices = targets.some((plot) => {
@@ -2757,6 +2826,8 @@ function plotSettingsActions(): MenuAction[] {
     return !!target && bulkPlotGateCandidates(target.id).length > 0;
   });
   return [
+    { label: "ドラッグで範囲拡大", run: () => setPlotTool("zoom-region") },
+    ...(activePlotZoom(plot) ? [{ label: "範囲拡大を解除", run: () => resetPlotZoom(plot) }] : []),
     ...(targets.some((plot) => plot.mode === "histogram") ? [
       { label: "ヒストグラムの比較・Control・色…", disabled: worksheetMode() !== "normal" || targets.length !== 1, run: () => histogramComparison(targets[0]) },
       ...(targets.length > 1 ? [{ label: "選択ヒストグラムを重ね合わせる", disabled: worksheetMode() !== "normal" || targets.some((plot) => plot.mode !== "histogram" || plot.x.channel !== targets[0].x.channel), run: combineSelectedHistograms }] : []),
@@ -2796,7 +2867,7 @@ function gateMenu(g: Gate, x: number, y: number, c?: WorksheetPlot, widget?: Wor
     },
     // A right-click on a visible gate replaces the plot context menu. Keep
     // plot-level controls reachable there, especially displayed-gate settings.
-    ...(c ? plotSettingsActions() : []),
+    ...(c ? plotSettingsActions(c) : []),
     ...(widget ? [comparisonAction(), widgetDeleteAction(widget)] : []),
     { label: "ゲート階層をコピー", run: () => copyGateBranch(g, targetSampleId ?? g.sampleId, "copy") },
     { label: "ゲート階層を切り取り", run: () => copyGateBranch(g, targetSampleId ?? g.sampleId, "cut") },
@@ -2842,7 +2913,7 @@ function openPlotMenu(c: WorksheetPlot, e: MouseEvent, hits: Gate[]) {
       e.clientY,
       "操作する分画を選択",
       [
-        ...plotSettingsActions(),
+        ...plotSettingsActions(c),
         plotDeleteAction(c),
         ...hits.map((g) => ({
           label: g.name,
@@ -2853,7 +2924,7 @@ function openPlotMenu(c: WorksheetPlot, e: MouseEvent, hits: Gate[]) {
     return;
   }
   contextMenu(e.clientX, e.clientY, selectedPlots().length > 1 ? `${selectedPlots().length}プロットを選択中` : "プロット", [
-    ...plotSettingsActions(),
+    ...plotSettingsActions(c),
     {
       label: "親集団に戻る",
       run: () => parentPopulation(c),
@@ -2963,12 +3034,18 @@ async function exportStatistics(id?: string) {
 async function copyPlot(c: WorksheetPlot) {
   const targets = selectedCards.has(c.id) ? selectedPlots() : [c];
   try {
-    const stages = targets.map((plot) => {
+    const images = targets.map((plot) => {
       const stage = document.querySelector<HTMLElement>(`[data-stage="${plot.id}"]`);
-      if (!stage || stage.classList.contains("invalid")) throw new Error("プロットの計算完了後にコピーしてください");
-      return stage;
+      const result = data.plots[plot.id];
+      const source = stage?.querySelector("canvas");
+      if (!stage || !source || !result || stage.classList.contains("invalid"))
+        throw new Error("プロットの計算完了後にコピーしてください");
+      if (plot.dotSize != null || oneDimensional(plot)) return { stage, canvas: source };
+      const canvas = document.createElement("canvas");
+      draw(stage, result, { ...displayedPlotStyle(plot, result), dotSize: 0.9 }, canvas);
+      return { stage, canvas };
     });
-    await copyPlotToClipboard(stages);
+    await copyPlotToClipboard(images);
     message(`${targets.length > 1 ? `${targets.length}プロットをまとめて` : "プロットを"}クリップボードにコピーしました`);
   } catch (error) {
     message(error instanceof Error ? error.message : String(error), true);
@@ -3460,24 +3537,7 @@ function wire() {
   );
   document.querySelectorAll<HTMLElement>("[data-tool]").forEach(
     (el) =>
-      (el.onclick = () => {
-        tool = el.dataset.tool!;
-        document
-          .querySelectorAll("[data-tool]")
-          .forEach((b) =>
-            b.classList.toggle(
-              "active",
-              (b as HTMLElement).dataset.tool === tool,
-            ),
-          );
-        message(
-          tool === "select"
-            ? "ゲートの線をドラッグで移動、白い頂点で形を編集します。"
-            : tool === "polygon"
-              ? "クリックで頂点、ダブルクリックで確定、Escで取消。"
-              : "プロット上でゲートを作成します。",
-        );
-      }),
+      (el.onclick = () => setPlotTool(el.dataset.tool!)),
   );
   document.querySelectorAll<HTMLButtonElement>("[data-gate-scope]").forEach(
     (el) =>
@@ -3723,7 +3783,7 @@ function wire() {
         event.clientY,
         selectedPlots().length > 1 ? `${selectedPlots().length}プロットを選択中` : "プロット",
         [
-          ...plotSettingsActions(),
+          ...plotSettingsActions(plot),
           plotDeleteAction(plot),
         ],
       );
@@ -4040,9 +4100,11 @@ function openAxisDetails(
     ) ?? anchor;
   editAxis(axisAnchor, side, c, matches.length, (value, scope) => {
     remember();
-    if (scope === "sheet")
-      for (const { p, k } of matches) p[k] = structuredClone(value);
-    else c[side] = value;
+    const axes = scope === "sheet" ? matches : [{ p: c, k: side }];
+    for (const { p, k } of axes) {
+      p[k] = structuredClone(value);
+      delete p.zoomRegion;
+    }
     changed();
     document
       .querySelector<HTMLElement>(
@@ -5092,7 +5154,7 @@ function alignBatchSourceRanges(sources: WorksheetPlot[]) {
       for (const side of ["x", "y"] as const) {
         if (side === "y" && oneDimensional(plot)) continue;
         const axisValue = plot[side];
-        const range = displayRange(side === "x" ? d.xRange : d.yRange);
+        const range = displayRange(side === "x" ? d.baseXRange ?? d.xRange : d.baseYRange ?? d.yRange);
         if (range && axisIsAuto(axisValue)) {
           axisValue.autoRange = true;
           axisValue.min = range[0];
@@ -5439,6 +5501,10 @@ document.addEventListener("keydown", (e) => {
     undo(e.key.toLowerCase() === "y" || e.shiftKey);
   }
   if (e.key === "Escape") {
+    if (tool === "zoom-region") {
+      setPlotTool("select");
+      return;
+    }
     if (focusedCard) {
       focusedCard = "";
       render();

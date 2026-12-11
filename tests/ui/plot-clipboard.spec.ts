@@ -70,6 +70,46 @@ test("plot context menu copies only that plot to the clipboard as a PNG", async 
   expect(image.height).toBeLessThan(box.height * 2.5);
 });
 
+test("clipboard PNG uses fine default points and restores them after an override", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto("/");
+  await clickDemo(page);
+  await expect(page.locator(".statistics")).toContainText("16,000", { timeout: 30_000 });
+  const copy = async () => {
+    await navigatorClipboardText(page, "before plot copy");
+    await page.keyboard.press("Control+c");
+    await expect.poll(async () => page.evaluate(async () => (await navigator.clipboard.read())[0].types.includes("image/png"))).toBe(true);
+    return await page.evaluate(async () => {
+      const [item] = await navigator.clipboard.read();
+      const bitmap = await createImageBitmap(await item.getType("image/png"));
+      const canvas = document.createElement("canvas");
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const ctx = canvas.getContext("2d")!;
+      ctx.drawImage(bitmap, 0, 0);
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let pointAlpha = 0;
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i + 2] > data[i] + 20) pointAlpha += data[i + 3];
+      }
+      return pointAlpha;
+    });
+  };
+  const edit = async (size: string) => {
+    await page.locator("[data-plot-options]").first().click();
+    const dialog = page.getByRole("dialog", { name: "プロット表示設定" });
+    await dialog.locator('[name="dotSize"]').fill(size);
+    await dialog.getByRole("button", { name: "表示設定を適用" }).click();
+    await expect(page.locator(".status")).not.toHaveClass(/pending/);
+  };
+  const fine = await copy();
+  expect(fine).toBeGreaterThan(0);
+  await edit("1.6");
+  expect(await copy()).toBeGreaterThan(fine);
+  await edit("");
+  expect(await copy()).toBe(fine);
+});
+
 test("transparent PNG copying preserves axes under zoom, combines selection and supports Ctrl+C", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto("/");

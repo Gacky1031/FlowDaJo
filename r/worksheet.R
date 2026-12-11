@@ -420,25 +420,46 @@ worksheet_plot <- function(entry, card, s, p=NULL, storage=NULL) {
   mode <- card$mode %||% "scatter"
   x <- cached_axis(entry,card$x); y <- if(mode %in% c("histogram","cdf"))rep(0,length(x))else cached_axis(entry,card$y)
   xr <- display_limits(x[pool],card$x); yr <- if(mode %in% c("histogram","cdf"))c(0,1)else display_limits(y[pool],card$y)
+  base_xr <- xr; base_yr <- yr
+  zoom <- card$zoomRegion
+  valid_zoom_axis <- function(region, axis) {
+    if (!is.list(region)) return(FALSE)
+    range <- c(region$min, region$max)
+    same_transform(region, axis) && is.numeric(range) &&
+      length(range)==2L && all(is.finite(range)) && range[1]<range[2]
+  }
+  if (!is.list(zoom) || !valid_zoom_axis(zoom$x, card$x) ||
+      !(if (mode %in% c("histogram","cdf")) is.null(zoom$y) else valid_zoom_axis(zoom$y, card$y))) zoom <- NULL
+  if (!is.null(zoom)) {
+    xr <- c(zoom$x$min, zoom$x$max)
+    if (!is.null(zoom$y)) yr <- c(zoom$y$min, zoom$y$max)
+  }
   auto_range <- function(values, axis, shown_range) {
     if(!isTRUE(axis$autoRange)) return(shown_range)
     display_limits(values[pool],list())
   }
-  auto_xr <- auto_range(x,card$x,xr)
-  auto_yr <- if(mode %in% c("histogram","cdf")) yr else auto_range(y,card$y,yr)
+  auto_xr <- auto_range(x,card$x,base_xr)
+  auto_yr <- if(mode %in% c("histogram","cdf")) yr else auto_range(y,card$y,base_yr)
   if(!mode %in% c("scatter","histogram","cdf","density","contour","pseudocolor","zebra"))fail("Unknown plot mode")
   if(!is.null(card$bins) && (length(card$bins)!=1 || !is.finite(card$bins) || card$bins<16 || card$bins>512))fail("Bins must be between 16 and 512")
   if(!is.null(card$dotSize) && (!is.finite(card$dotSize)||card$dotSize<.5||card$dotSize>8))fail("Dot size must be between 0.5 and 8")
   if(!is.null(card$dotOpacity) && (!is.finite(card$dotOpacity)||card$dotOpacity<.05||card$dotOpacity>1))fail("Dot opacity must be between 0.05 and 1")
+  dot_percent <- card$dotPercent %||% 100
+  if (!is.numeric(dot_percent) || length(dot_percent)!=1L || !is.finite(dot_percent) || dot_percent<0 || dot_percent>100)
+    fail("Dot percentage must be between 0 and 100")
   render_x <- x; render_y <- y
-  if(identical(card$x$scale,"log"))render_x[!is.finite(render_x)] <- xr[1]
-  if(identical(card$y$scale,"log"))render_y[!is.finite(render_y)] <- yr[1]
+  if(is.null(zoom) && identical(card$x$scale,"log"))render_x[!is.finite(render_x)] <- xr[1]
+  if(is.null(zoom) && identical(card$y$scale,"log"))render_y[!is.finite(render_y)] <- yr[1]
   finite_axes <- if(mode %in% c("histogram","cdf")) is.finite(x[pool]) else is.finite(render_x[pool])&is.finite(render_y[pool])
   excluded <- sum(!finite_axes)
   in_view <- finite_axes & x[pool]>=xr[1] & x[pool]<=xr[2]
   if(!mode %in% c("histogram","cdf")) in_view <- in_view & y[pool]>=yr[1] & y[pool]<=yr[2]
-  visible <- pool[finite_axes]; shown_count <- length(visible)
-  max_points <- 12000L; index <- if(length(visible)>max_points) visible[unique(round(seq(1,length(visible),length.out=max_points)))] else visible
+  visible <- pool[if (is.null(zoom)) finite_axes else in_view]
+  shown_count <- length(visible)
+  normal_points <- min(12000L, shown_count)
+  n_points <- if (dot_percent==0 || !normal_points) 0L else max(1L, round(normal_points*dot_percent/100))
+  index <- if (n_points==shown_count) visible else if (!n_points) integer() else if (n_points==1L) visible[ceiling(shown_count/2)] else
+    visible[round(seq(1, shown_count, length.out=n_points))]
   histogram <- NULL; histogram_series <- NULL; cdf <- NULL; density <- NULL; point_density <- numeric()
   if(mode=="histogram") {
     norm <- card$histogramNormalize %||% "count"
@@ -460,9 +481,10 @@ worksheet_plot <- function(entry, card, s, p=NULL, storage=NULL) {
       },error=function(e) { source$error <- conditionMessage(e); source$values <- numeric(); source })
     })
     combined <- unlist(lapply(series_values,function(source)source$values),use.names=FALSE)
-    xr <- display_limits(combined,card$x)
-    auto_xr <- if(isTRUE(card$x$autoRange))display_limits(combined,list())else xr
-    breaks <- seq(xr[1],xr[2],length.out=as.integer(card$bins %||% 256L)+1L)
+    base_xr <- display_limits(combined,card$x)
+    if (is.null(zoom)) xr <- base_xr
+    auto_xr <- if(isTRUE(card$x$autoRange))display_limits(combined,list())else base_xr
+    breaks <- seq(base_xr[1],base_xr[2],length.out=as.integer(card$bins %||% 256L)+1L)
     histogram_series <- lapply(series_values,function(source) {
       h <- histogram_distribution(source$values,breaks,norm,isTRUE(card$histogramSmoothing %||% TRUE))
       source$values <- NULL
@@ -473,7 +495,7 @@ worksheet_plot <- function(entry, card, s, p=NULL, storage=NULL) {
     yr <- c(0,max(1,counts)*1.08); auto_yr <- yr
     shown_count <- histogram_series[[1]]$shown; index <- integer()
   } else if(mode=="cdf") {
-    values <- sort(x[pool]); values <- values[is.finite(values)&values>=xr[1]&values<=xr[2]]
+    values <- sort(x[pool]); values <- values[is.finite(values)&values>=base_xr[1]&values<=base_xr[2]]
     cdf <- list(x=I(values),y=I(if(length(values)) 100*seq_along(values)/length(values) else numeric()),condition="selected events with finite x inside xRange")
     yr <- c(0,100); shown_count <- length(values); index <- integer()
   } else if(mode %in% c("density","contour","pseudocolor","zebra")) {
@@ -535,10 +557,12 @@ worksheet_plot <- function(entry, card, s, p=NULL, storage=NULL) {
     deepest_depth[replace] <- depth
   }
    list(id=card$id,x=card$x,y=card$y,mode=mode,sampleId=s$id,sampleName=s$name,gateId=gate_id,
-        xRange=as.list(xr),yRange=as.list(yr),autoXRange=as.list(auto_xr),autoYRange=as.list(auto_yr),xTicks=axis_ticks(card$x,xr),yTicks=if(mode %in% c("histogram","cdf")) list() else axis_ticks(card$y,yr),
+        xRange=as.list(xr),yRange=as.list(yr),baseXRange=as.list(base_xr),baseYRange=as.list(base_yr),zoomRegion=zoom,
+        autoXRange=as.list(auto_xr),autoYRange=as.list(auto_yr),xTicks=axis_ticks(card$x,xr),yTicks=if(mode %in% c("histogram","cdf")) list() else axis_ticks(card$y,yr),
        points=list(),gateAxisMaps=gate_axis_maps(eligible_gates,card,xr,yr),xValues=I(if(length(index)) unname(render_x[index]) else numeric()),yValues=I(if(length(index)) unname(render_y[index]) else numeric()),pointDensity=I(point_density),pointColors=I(point_colors),displayGateIds=as.list(display_ids),
-       histogram=histogram,histogramSeries=histogram_series,cdf=cdf,density=density,shown=if(mode %in% c("density","contour","pseudocolor","zebra","histogram","cdf")) shown_count else length(index),total=length(pool),excluded=excluded,
-       dotSize=card$dotSize %||% 1.6,dotOpacity=card$dotOpacity %||% .6,color=card$color %||% "#146b8c",smoothing=card$smoothing %||% TRUE,showOutliers=card$showOutliers %||% TRUE,
+       histogram=histogram,histogramSeries=histogram_series,cdf=cdf,density=density,shown=if(mode %in% c("density","contour","zebra","histogram","cdf")) shown_count else length(index),total=length(pool),excluded=excluded,
+       dotSize=card$dotSize %||% 1.6,dotOpacity=card$dotOpacity %||% .6,dotPercent=dot_percent,
+       color=card$color %||% "#146b8c",smoothing=card$smoothing %||% TRUE,showOutliers=card$showOutliers %||% TRUE,
        contourPercent=card$contourPercent %||% 10,bins=card$bins %||% if(mode=="histogram")256 else 128,histogramNormalize=card$histogramNormalize %||% "count",histogramSmoothing=card$histogramSmoothing %||% identical(mode,"histogram"),compensationEnabled=isTRUE(s$compensation$enabled),compensation=s$compensation)
 }
 
@@ -709,6 +733,7 @@ draw_card <- function(card,d,compact=FALSE,sample_info=NULL,worksheet_layout=FAL
   }
   plot(NA,xlim=unlist(d$xRange),ylim=unlist(d$yRange),axes=FALSE,xaxs="i",yaxs="i",xlab="",ylab="",main=NULL)
   col<-d$color;alpha<-d$dotOpacity;den<-d$density;pd<-unlist(d$pointDensity)
+  dot_cex <- (card$dotSize %||% .9) / 5
   xs<-unlist(d$xValues);ys<-unlist(d$yValues)
   if(mode %in% c("scatter","pseudocolor","density","contour","zebra")) {
     xs<-pmax(unlist(d$xRange)[1],pmin(unlist(d$xRange)[2],xs))
@@ -720,16 +745,16 @@ draw_card <- function(card,d,compact=FALSE,sample_info=NULL,worksheet_layout=FAL
     nx<-length(den$x);ny<-length(den$y);z<-unlist(den$z);dx<-diff(unlist(d$xRange))/nx;dy<-diff(unlist(d$yRange))/ny
     keep<-which(z>0);cols<-if(mode=="density")heat_colors(z) else ifelse(findInterval(z,unlist(den$levels))%%2,"#dcecf0","#f7fafb")
     if(length(keep)){xx<-rep(unlist(den$x),ny);yy<-rep(unlist(den$y),each=nx);rect(xx[keep]-dx/2,yy[keep]-dy/2,xx[keep]+dx/2,yy[keep]+dy/2,col=cols[keep],border=NA)}
-  } else if(mode=="pseudocolor") {if(length(xs))points(xs,ys,pch=16,cex=d$dotSize/5,col=adjustcolor(heat_colors(pd,TRUE),alpha.f=alpha+(1-alpha)*.45))}
+  } else if(mode=="pseudocolor") {if(length(xs))points(xs,ys,pch=16,cex=dot_cex,col=adjustcolor(heat_colors(pd,TRUE),alpha.f=alpha+(1-alpha)*.45))}
   else if(mode=="scatter" && length(xs)) {
     point_colors<-unlist(d$pointColors %||% character(),use.names=FALSE)
     if(length(point_colors)!=length(xs))point_colors<-rep("",length(xs))
     point_colors[!nzchar(point_colors)]<-col
-    points(xs,ys,pch=16,cex=d$dotSize/5,col=adjustcolor(point_colors,alpha.f=alpha))
+    points(xs,ys,pch=16,cex=dot_cex,col=adjustcolor(point_colors,alpha.f=alpha))
   }
   if(mode %in% c("contour","zebra"))for(line in den$contours)lines(unlist(line$x),unlist(line$y),col=col,lwd=.8)
   if(mode %in% c("contour","density","zebra") && isTRUE(d$showOutliers) && length(den$levels) && length(xs)) {
-    keep<-is.finite(pd)&pd<min(unlist(den$levels));if(any(keep))points(xs[keep],ys[keep],pch=16,cex=d$dotSize/5,col=adjustcolor(col,alpha.f=alpha))
+    keep<-is.finite(pd)&pd<min(unlist(den$levels));if(any(keep))points(xs[keep],ys[keep],pch=16,cex=dot_cex,col=adjustcolor(col,alpha.f=alpha))
   }
   if(!isFALSE(card$showTicks))draw_ticks(d,mode,!isFALSE(card$showXAxis),compact,auto_font)
   if(!isFALSE(card$showXAxis) && !isFALSE(card$showXTitle)) {
@@ -791,6 +816,11 @@ draw_child_gates <- function(card,d,project,statistics=list(),auto_font=FALSE) {
       next
     }
     if(d$mode %in% c("histogram","cdf") || !same_axis(g$y,card$y)) next
+    if (!is.null(d$zoomRegion) && g$type!="quadrant") {
+      v <- if (length(g$vertices)) matrix_from(g$vertices) else
+        cbind(unlist(g$bounds[1:2]), unlist(g$bounds[3:4]))
+      if (all(v[,1]<xr[1]) || all(v[,1]>xr[2]) || all(v[,2]<yr[1]) || all(v[,2]>yr[2])) next
+    }
     if(g$type=="rectangle") {
       b<-unlist(g$bounds); rect(b[1],b[3],b[2],b[4],border=gate_col(g),lwd=1.1)
       draw_label(g,b[1]+.02*diff(xr),b[4]+.02*diff(yr))
@@ -806,6 +836,9 @@ draw_child_gates <- function(card,d,project,statistics=list(),auto_font=FALSE) {
         seen_groups <- c(seen_groups,group)
       }
       right <- g$quadrant %in% c(2,4); upper <- g$quadrant %in% c(1,2)
+      if (!is.null(d$zoomRegion) &&
+          ((if (right) g$center[[1]]>=xr[2] else g$center[[1]]<=xr[1]) ||
+           (if (upper) g$center[[2]]>=yr[2] else g$center[[2]]<=yr[1]))) next
       draw_label(g,if(right)xr[2]-.02*diff(xr) else xr[1]+.02*diff(xr),
         if(upper)yr[2]-.06*diff(yr) else yr[1]+.02*diff(yr),if(right)1 else 0)
     }

@@ -552,6 +552,16 @@ main {
 .plot-stage svg {
   overflow: hidden;
 }
+.plot-zoom-tool .plot-stage,
+.plot-zoom-tool .plot-stage svg * {
+  cursor: crosshair;
+}
+.plot-zoom-region {
+  fill: #1c6d9c22;
+  stroke: #1c6d9c;
+  stroke-dasharray: 4 3;
+  pointer-events: none;
+}
 .gate-shape {
   pointer-events: stroke;
   cursor: move;

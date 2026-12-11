@@ -1,6 +1,7 @@
 const FONT = "Segoe UI, Arial, sans-serif";
 const MAX_PLOT_GAP = 8;
 const COMPOSITE_PADDING = 4;
+type ClipboardPlot = { stage: HTMLElement; canvas: HTMLCanvasElement };
 
 function loadImage(url: string) {
   return new Promise<HTMLImageElement>((resolve, reject) => {
@@ -11,9 +12,8 @@ function loadImage(url: string) {
   });
 }
 
-// Composes the on-screen plot, gate overlay and axis names on a transparent canvas.
-async function plotStageCanvas(stage: HTMLElement): Promise<CanvasRenderingContext2D> {
-  const source = stage.querySelector("canvas");
+// Composes the plot bitmap, gate overlay and axis names on a transparent canvas.
+async function plotStageCanvas({ stage, canvas: source }: ClipboardPlot): Promise<CanvasRenderingContext2D> {
   const w = stage.clientWidth;
   const h = stage.clientHeight;
   if (!source || w <= 0 || h <= 0) throw new Error("コピーできるプロットがありません");
@@ -28,7 +28,7 @@ async function plotStageCanvas(stage: HTMLElement): Promise<CanvasRenderingConte
   const svg = stage.querySelector("svg");
   if (svg) {
     const copy = svg.cloneNode(true) as SVGSVGElement;
-    copy.querySelectorAll("[data-handle]").forEach((item) => item.remove());
+    copy.querySelectorAll("[data-handle], .plot-zoom-region").forEach((item) => item.remove());
     copy.setAttribute("xmlns", "http://www.w3.org/2000/svg");
     copy.setAttribute("width", String(w));
     copy.setAttribute("height", String(h));
@@ -70,10 +70,6 @@ function pngBlob(canvas: HTMLCanvasElement): Promise<Blob> {
   );
 }
 
-export async function plotStageBlob(stage: HTMLElement): Promise<Blob> {
-  return pngBlob((await plotStageCanvas(stage)).canvas);
-}
-
 function visibleBounds(context: CanvasRenderingContext2D) {
   const { width, height } = context.canvas;
   const pixels = context.getImageData(0, 0, width, height).data;
@@ -106,18 +102,18 @@ function compactOffsets(intervals: { start: number; size: number }[]) {
   return offsets;
 }
 
-export async function plotsBlob(stages: HTMLElement[]): Promise<Blob> {
-  if (!stages.length) throw new Error("コピーするプロットを選択してください");
-  if (stages.length === 1) return plotStageBlob(stages[0]);
-  const board = stages[0].closest<HTMLElement>(".board");
+async function plotsBlob(plots: ClipboardPlot[]): Promise<Blob> {
+  if (!plots.length) throw new Error("コピーするプロットを選択してください");
+  if (plots.length === 1) return pngBlob((await plotStageCanvas(plots[0])).canvas);
+  const board = plots[0].stage.closest<HTMLElement>(".board");
   const zoom = board ? board.getBoundingClientRect().width / board.offsetWidth || 1 : 1;
-  const bounds = stages.map((stage) => {
+  const bounds = plots.map(({ stage }) => {
     const rect = stage.getBoundingClientRect();
     if (!rect.width || !rect.height) throw new Error("表示中のプロットを選択してください");
     return { left: rect.left / zoom, top: rect.top / zoom, width: stage.clientWidth, height: stage.clientHeight };
   });
-  const images = await Promise.all(stages.map(async (stage, index) => {
-    const context = await plotStageCanvas(stage);
+  const images = await Promise.all(plots.map(async (plot, index) => {
+    const context = await plotStageCanvas(plot);
     const crop = visibleBounds(context);
     const { left, top, width, height } = bounds[index];
     const ratioX = context.canvas.width / width;
@@ -147,9 +143,9 @@ export async function plotsBlob(stages: HTMLElement[]): Promise<Blob> {
   return pngBlob(canvas);
 }
 
-export async function copyPlotToClipboard(stage: HTMLElement | HTMLElement[]) {
+export async function copyPlotToClipboard(plots: ClipboardPlot[]) {
   if (!navigator.clipboard?.write || typeof ClipboardItem === "undefined")
     throw new Error("この環境では画像のクリップボードコピーに対応していません");
   // Submit during the click/keyboard gesture; Safari also accepts a promised PNG.
-  await navigator.clipboard.write([new ClipboardItem({ "image/png": plotsBlob(Array.isArray(stage) ? stage : [stage]) })]);
+  await navigator.clipboard.write([new ClipboardItem({ "image/png": plotsBlob(plots) })]);
 }

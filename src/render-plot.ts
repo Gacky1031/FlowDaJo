@@ -338,9 +338,9 @@ export function drawPlot(
   stage: HTMLElement,
   d: WorksheetData,
   style?: WorksheetPlot,
+  canvas = stage.querySelector("canvas"),
 ) {
-  const g = geometry(stage, d),
-    canvas = stage.querySelector("canvas");
+  const g = geometry(stage, d);
   if (!canvas || g.w <= 0 || g.h <= 0) return;
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
@@ -431,12 +431,14 @@ export function drawPlot(
   } else points(ctx, g, d, style, mode === "pseudocolor");
   ctx.restore();
   histogramLegend(ctx, g, d, color);
-  const yLabel = stage.querySelector<HTMLElement>(".axis-y");
-  if (yLabel) yLabel.style.top = `${(g.top + g.bottom) / 2}px`;
-  const xLabel = stage.querySelector<HTMLElement>(".axis-x");
-  if (xLabel) {
-    xLabel.style.left = `${g.left}px`;
-    xLabel.style.width = `${g.right - g.left}px`;
+  if (canvas.parentElement === stage) {
+    const yLabel = stage.querySelector<HTMLElement>(".axis-y");
+    if (yLabel) yLabel.style.top = `${(g.top + g.bottom) / 2}px`;
+    const xLabel = stage.querySelector<HTMLElement>(".axis-x");
+    if (xLabel) {
+      xLabel.style.left = `${g.left}px`;
+      xLabel.style.width = `${g.right - g.left}px`;
+    }
   }
 
   if (style?.showPlotTitle === false) {

@@ -106,6 +106,8 @@ export interface PlotStyle {
   gateLabelFontSizePt?: number;
   dotSize?: number;
   dotOpacity?: number;
+  /** Percentage of the dots normally rendered for this plot. */
+  dotPercent?: number;
   color?: string;
   smoothing?: boolean;
   showOutliers?: boolean;
@@ -130,7 +132,12 @@ export interface PlotStyle {
   /** Tick marks and tick labels on both axes. */
   showTicks?: boolean;
 }
+export interface PlotZoomRegion {
+  x: Axis & { min: number; max: number };
+  y?: Axis & { min: number; max: number };
+}
 export interface WorksheetPlot extends Plot, PlotStyle {
+  zoomRegion?: PlotZoomRegion;
   /** Immutable import settings for the channels currently assigned to each axis. */
   importedAxes?: { x: Axis; y: Axis };
   histogramOverlays?: HistogramOverlay[];
@@ -224,6 +231,10 @@ export interface WorksheetTemplate {
   sampleBindings?: { id: string; name: string; channels: { id: string; label: string }[] }[];
 }
 export interface WorksheetData extends PlotData, PlotStyle {
+  zoomRegion?: PlotZoomRegion;
+  /** Display bounds before applying the zoom region. */
+  baseXRange?: [number, number];
+  baseYRange?: [number, number];
   /** Monotone coordinate maps for editing gates in their original transform. */
   gateAxisMaps?: { source: Axis; target: Axis; from: number[]; to: number[] }[];
   xTicks?: { value: number; label: string; major?: boolean }[];

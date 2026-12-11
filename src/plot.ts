@@ -94,6 +94,11 @@ export function overlay(
       vertices = [shown.center!];
       shape = `<path d="M ${geo.px(shown.center![0])} ${geo.top} V ${geo.bottom} M ${geo.left} ${geo.py(shown.center![1])} H ${geo.right}"/>`;
     }
+    if (d.zoomRegion && g.type !== "quadrant" && vertices.length) {
+      const outline = shown.vertices ?? vertices;
+      if (outline.every(([x]) => x < d.xRange[0]) || outline.every(([x]) => x > d.xRange[1]) ||
+          outline.every(([, y]) => y < d.yRange[0]) || outline.every(([, y]) => y > d.yRange[1])) return;
+    }
     const active = g.id === selected || ghost;
     const first = vertices[0];
     const color = style?.blackGateOutlines ? "#000" : g.color ?? "#303e48";
@@ -126,6 +131,11 @@ export function overlay(
   )) {
     const right = g.quadrant === 2 || g.quadrant === 4,
       upper = g.quadrant === 1 || g.quadrant === 2;
+    if (d.zoomRegion) {
+      const [x, y] = projectGatePoint(g, d, g.center!);
+      if ((right ? x >= d.xRange[1] : x <= d.xRange[0]) ||
+          (upper ? y >= d.yRange[1] : y <= d.yRange[0])) continue;
+    }
     if (gateLabel(g)) html += label(g, right ? geo.right - 5 : geo.left + 5, upper ? geo.top + fontSize + 2 : geo.bottom - 8, right ? "end" : "start");
   }
   if (preview) drawGate(preview, true);
@@ -151,6 +161,7 @@ export interface PlotActions {
   context: (event: MouseEvent, gates: Gate[]) => void;
   statistics: () => Statistic[];
   moveLabel: (plot: WorksheetPlot, id: string, position: { x: number; y: number }) => void;
+  zoom: (plot: WorksheetPlot, x: [number, number], y?: [number, number]) => void;
   commit: (
     plot: WorksheetPlot,
     d: WorksheetData,
@@ -170,6 +181,7 @@ export function gestures(
     handle: number | undefined,
     polygon: number[][] = [];
   let labelDrag: { id: string; start: number[]; initial: { x: number; y: number }; position: { x: number; y: number } } | undefined;
+  let zoomDrag: { start: number[]; rect: SVGRectElement } | undefined;
   let ignoreLabelClickUntil = 0;
   const redraw = () =>
     overlay(
@@ -184,8 +196,10 @@ export function gestures(
       labelDrag && { id: labelDrag.id, position: labelDrag.position },
     );
   const clipToPlot = (gate: Gate): Gate => {
-    const low = projectGatePoint(gate, d, [d.xRange[0], d.yRange[0]], true);
-    const high = projectGatePoint(gate, d, [d.xRange[1], d.yRange[1]], true);
+    const xr = original && d.zoomRegion ? d.baseXRange ?? d.xRange : d.xRange;
+    const yr = original && d.zoomRegion ? d.baseYRange ?? d.yRange : d.yRange;
+    const low = projectGatePoint(gate, d, [xr[0], yr[0]], true);
+    const high = projectGatePoint(gate, d, [xr[1], yr[1]], true);
     const xRange: [number, number] = [low[0], high[0]], yRange: [number, number] = [low[1], high[1]];
     const clip = (value: number, range: [number, number]) =>
       Math.max(range[0], Math.min(range[1], value));
@@ -206,6 +220,8 @@ export function gestures(
     return gate;
   };
   const cancel = () => {
+    zoomDrag?.rect.remove();
+    zoomDrag = undefined;
     labelDrag = undefined;
     start = undefined;
     original = undefined;
@@ -218,6 +234,17 @@ export function gestures(
     if (e.button !== 0 || (e.target as Element).closest("button")) return;
     const geo = geometry(stage, d);
     if (!geo.contains(e)) return;
+    if (a.tool() === "zoom-region") {
+      const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+      rect.setAttribute("class", "plot-zoom-region");
+      stage.querySelector("svg")!.append(rect);
+      zoomDrag = { start: geo.point(e), rect };
+      stage.focus({ preventScroll: true });
+      stage.setPointerCapture(e.pointerId);
+      a.gesture(true);
+      e.preventDefault();
+      return;
+    }
     const label = (e.target as Element).closest<SVGTextElement>("[data-gate-label]");
     if (label) {
       const position = {
@@ -270,6 +297,19 @@ export function gestures(
     e.preventDefault();
   };
   stage.onpointermove = (e) => {
+    if (zoomDrag) {
+      const geo = geometry(stage, d);
+      const [x, y] = geo.point(e);
+      const [startX, startY] = zoomDrag.start;
+      const onlyX = oneDimensional(d);
+      const left = Math.min(geo.px(x), geo.px(startX));
+      const top = onlyX ? geo.top : Math.min(geo.py(y), geo.py(startY));
+      zoomDrag.rect.setAttribute("x", String(left));
+      zoomDrag.rect.setAttribute("y", String(top));
+      zoomDrag.rect.setAttribute("width", String(Math.abs(geo.px(x) - geo.px(startX))));
+      zoomDrag.rect.setAttribute("height", String(onlyX ? geo.bottom - geo.top : Math.abs(geo.py(y) - geo.py(startY))));
+      return;
+    }
     if (labelDrag) {
       const pt = geometry(stage, d).point(e);
       labelDrag.position = {
@@ -337,6 +377,20 @@ export function gestures(
     redraw();
   };
   stage.onpointerup = (e) => {
+    if (zoomDrag) {
+      const geo = geometry(stage, d);
+      const [x, y] = geo.point(e);
+      const [startX, startY] = zoomDrag.start;
+      const onlyX = oneDimensional(d);
+      zoomDrag.rect.remove();
+      zoomDrag = undefined;
+      a.gesture(false);
+      if (Math.abs(geo.px(x) - geo.px(startX)) < 5 ||
+          (!onlyX && Math.abs(geo.py(y) - geo.py(startY)) < 5)) return;
+      a.zoom(card, [Math.min(x, startX), Math.max(x, startX)],
+        onlyX ? undefined : [Math.min(y, startY), Math.max(y, startY)]);
+      return;
+    }
     if (labelDrag) {
       const drag = labelDrag;
       ignoreLabelClickUntil = performance.now() + 500;
