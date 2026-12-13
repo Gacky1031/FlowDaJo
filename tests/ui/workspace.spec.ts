@@ -179,6 +179,7 @@ test("global worksheet: free plots, editing, responsive jobs, axes, comparison a
   await page.locator("#save").click();
   await expect(page.locator(".status")).toContainText("保存しました");
   await page.locator("#new-sheet").click();
+  await page.getByRole("button", { name: /Global · 共通解析/ }).click();
   await page.locator("#add-plot").click();
   await expect(page.locator(".plot-card")).toHaveCount(1);
   await clickToolbarAction(page, "#load");

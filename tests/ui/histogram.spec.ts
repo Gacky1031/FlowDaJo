@@ -112,7 +112,10 @@ test("histograms merge by dragging, preserve either control in expansion, and ro
 
 test("histogram merging is Normal-only, works from the selection menu, and clears a solitary control", async ({ page }) => {
   await page.goto("/");
-  await clickDemo(page); await clickDemo(page);
+  await clickDemo(page);
+  // The first import replaces the start menu with the workspace file menu.
+  await expect(page.locator("button.sample")).toHaveCount(1);
+  await clickDemo(page);
   await expect(page.locator("button.sample")).toHaveCount(2);
   await page.locator("[data-mode]").first().selectOption("histogram");
   await page.locator("[data-duplicate]").first().click();

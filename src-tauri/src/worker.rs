@@ -8,8 +8,9 @@ use std::{
     sync::{
         mpsc::{self, Receiver},
         Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 struct Worker {
     child: Child,
@@ -22,6 +23,12 @@ impl Drop for Worker {
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+// Preview rendering can be stopped without losing the interactive R cache.
+static PDF_WORKER: OnceLock<Mutex<Option<Worker>>> = OnceLock::new();
+static CANCEL_GENERATION: AtomicU64 = AtomicU64::new(0);
+pub fn cancel_preview() {
+    CANCEL_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 static WORKER: OnceLock<Mutex<Option<Worker>>> = OnceLock::new();
 fn state() -> &'static Mutex<Option<Worker>> {
@@ -104,6 +111,10 @@ impl Worker {
     }
 }
 pub fn shutdown() {
+    cancel_preview();
+    if let Some(lock) = PDF_WORKER.get() {
+        if let Ok(mut guard) = lock.lock() { *guard = None; }
+    }
     if let Ok(mut guard) = state().lock() {
         *guard = None;
     }
@@ -129,6 +140,7 @@ pub fn call(script: PathBuf, storage: PathBuf, mut payload: Value) -> Result<Val
         "plot_svg",
         "pdf",
         "save",
+        "backup_history",
         "save_template",
         "load_template",
         "load",
@@ -137,9 +149,12 @@ pub fn call(script: PathBuf, storage: PathBuf, mut payload: Value) -> Result<Val
     {
         return Err("Unsupported analysis action".into());
     }
+    let exporting = matches!(action, "worksheet_pdf" | "worksheet_report_pdf");
+    let generation = CANCEL_GENERATION.load(Ordering::SeqCst);
     payload["storage"] = storage.to_string_lossy().into_owned().into();
     std::fs::create_dir_all(storage).map_err(|e| e.to_string())?;
-    let mut guard = state().lock().map_err(|_| "Worker lock failed")?;
+    let slot = if exporting { PDF_WORKER.get_or_init(|| Mutex::new(None)) } else { state() };
+    let mut guard = slot.lock().map_err(|_| "Worker lock failed")?;
     if guard.as_ref().map_or(true, |w| w.script != script) {
         *guard = Some(Worker::start(script)?);
     }
@@ -154,13 +169,23 @@ pub fn call(script: PathBuf, storage: PathBuf, mut payload: Value) -> Result<Val
         *guard = None;
         return Err(format!("R worker stopped; retry the operation: {e}"));
     }
-    let output = match worker.output.recv_timeout(Duration::from_secs(180)) {
-        Ok(Ok(line)) => line,
+    let started = Instant::now();
+    let output = loop {
+        let wait = if exporting { Duration::from_millis(150) } else { Duration::from_secs(180) };
+        match worker.output.recv_timeout(wait) {
+        Err(mpsc::RecvTimeoutError::Timeout) if exporting && started.elapsed() < Duration::from_secs(1800) => {
+            if generation != CANCEL_GENERATION.load(Ordering::SeqCst) {
+                *guard = None;
+                return Err("PDFの生成を中止しました。".into());
+            }
+        }
+        Ok(Ok(line)) => break line,
         other => {
             *guard = None;
             return Err(format!(
                 "R worker stopped or timed out; next request will restart it: {other:?}"
             ));
+        }
         }
     };
     let result: Value = match serde_json::from_str(&output) {

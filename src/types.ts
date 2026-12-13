@@ -47,6 +47,8 @@ export interface Sample {
   events: number;
   channels: { id: string; label: string }[];
   compensation: Compensation;
+  compensationDraft?: Compensation;
+  review?: 'working' | 'done' | 'recheck';
   plots?: Plot[];
 }
 export interface Gate {
@@ -54,7 +56,9 @@ export interface Gate {
   sampleId: string;
   name: string;
   parent: string;
-  type: "rectangle" | "polygon" | "quadrant" | "ellipse" | "range";
+  type: "rectangle" | "polygon" | "quadrant" | "ellipse" | "range" | "boolean";
+  /** Boolean gates use population IDs for membership. Axes only supply the default plot view. */
+  logic?: { operator: "and" | "or"; terms: { id: string; not: boolean }[] };
   x: Axis;
   y: Axis;
   bounds?: number[];
@@ -62,6 +66,8 @@ export interface Gate {
   center?: number[];
   quadrant?: number;
   groupId?: string;
+  /** Shape at the time this gate was converted from a Global gate. */
+  globalShape?: Pick<Gate, "bounds" | "vertices" | "center" | "edgeExtent">;
   /** Global gates are evaluated for every sample; sample gates stay local. */
   scope?: "global" | "sample";
   /** Stable color used in gate overlays and plots of this population. */
@@ -108,6 +114,7 @@ export interface PlotStyle {
   dotOpacity?: number;
   /** Percentage of the dots normally rendered for this plot. */
   dotPercent?: number;
+  allDots?: boolean;
   color?: string;
   smoothing?: boolean;
   showOutliers?: boolean;
@@ -192,6 +199,7 @@ export interface CompensationWidget {
   sampleId?: string;
   /** Selected destinations for applying the edited matrix. */
   targetSampleIds?: string[];
+  targetSourceId?: string;
   /** Fluorescence channels currently shown in the matrix. Undefined shows all. */
   visibleChannels?: string[];
 }

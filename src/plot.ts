@@ -11,7 +11,7 @@ export { geometry, drawPlot as draw } from "./render-plot";
 import { gateContains } from "./gate-hit";
 import { gateAppliesToSample, oneDimensional } from "./model";
 export const compatible = (g: Gate, d: WorksheetData) =>
-  gateAppliesToSample(g, d.sampleId) &&
+  g.type !== "boolean" && gateAppliesToSample(g, d.sampleId) &&
   g.x.channel === d.x.channel &&
   (g.type === "range" || g.y.channel === d.y.channel) &&
   (oneDimensional(d) ? g.type === "range" : g.type !== "range");

@@ -21,6 +21,8 @@ test("zoom clips events and dot percentage thins the drawing without changing po
     };
     const baseline = await analyze({});
     assert.equal(baseline.plot.shown, 12000);
+    assert.equal((await analyze({allDots:true})).plot.shown,16000);
+    assert.equal((await analyze({allDots:true,dotPercent:25})).plot.shown,4000);
     const thinned = await analyze({ dotPercent: 25 });
     assert.equal(thinned.plot.xValues.length, 3000);
     assert.deepEqual(thinned.stats, baseline.stats);

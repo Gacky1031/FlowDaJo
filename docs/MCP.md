@@ -9,6 +9,7 @@
 - `import_samples`: FCSファイル、DIVAフォルダ（既存のDIVA取り込み制限は同じ）
 - `put_worksheet`: Global/Normalシート、複数プロット、軸、表示形式、位置・サイズ
 - `put_gate`: Global/個別ゲートの作成・更新。既定はGlobal
+- `put_boolean_gate` で既存分画を組み合わせます。`id`、`name`、`sampleId` に加え、`operator` に `and` または `or`、`terms` に `[{"id":"A"},{"id":"B","not":true}]` のような分画IDの一覧を指定します。`parent` の既定値は `root` です。個別分画を参照する場合は `scope` を `sample` にします。
 - `set_compensation`: スピルオーバー行列を更新
 - `analyze`: 全イベントの分画統計、プロット範囲・細胞数
 - `export`: CSV、ワークシートPDF、全サンプルPDF、単一プロットPDF/SVG

@@ -12,6 +12,7 @@
 .cache_metrics$rawHits <- 0L
 .cache_metrics$compensations <- 0L
 .cache_metrics$maskBuilds <- 0L
+.cache_metrics$reusedGates <- 0L
 .cache_metrics$plotBuilds <- 0L
 .cache_metrics$evictions <- 0L
 .cache_metrics$rawSeconds <- 0
@@ -77,10 +78,33 @@ session_analysis <- function(p, s, storage) {
   gates <- Filter(function(g) gate_applies_to_sample(g, s$id), p$gates %||% list())
   if (is.null(entry$masks) || !identical(entry$gates, gates)) {
     started <- proc.time()[["elapsed"]]
-    entry$masks <- gate_masks(entry$frame, gates)
+    # A changed parent invalidates every descendant, including gates placed
+    # earlier in the array. The frame cache clears masks on matrix changes.
+    old <- entry$gates
+    ids <- vapply(gates, function(g) g$id, "")
+    old_ids <- vapply(old, function(g) g$id, "")
+    keep <- ids[vapply(gates, function(g) {
+      i <- match(g$id, old_ids)
+      !is.na(i) && identical(g, old[[i]]) && !is.null(entry$masks[[g$id]])
+    }, FALSE)]
+    repeat {
+      valid <- keep[vapply(keep, function(id) {
+        g <- gates[[match(id,ids)]]
+        refs <- if (identical(g$type,"boolean")) vapply(g$logic$terms,function(t)t$id,"")
+        all(c(g$parent %||% "root",refs) %in% c("root",keep))
+      }, FALSE)]
+      if(length(valid) == length(keep)) break
+      keep <- valid
+    }
+    previous <- entry$stats
+    previous_ids <- vapply(previous, function(row) row$id, "")
+    entry$masks <- gate_masks(entry$frame, gates, entry$masks[keep])
+    .cache_metrics$reusedGates <- .cache_metrics$reusedGates + length(keep)
     entry$gates <- gates
     f <- entry$frame; masks <- entry$masks
     entry$stats <- lapply(c(list(list(id = "root", name = "All events", parent = NULL)), gates), function(g) {
+      if (g$id %in% c("root",keep) && g$id %in% previous_ids)
+        return(previous[[match(g$id,previous_ids)]])
       count <- sum(masks[[g$id]]); parent <- sum(masks[[g$parent %||% "root"]])
       medians <- if (count) apply(exprs(f)[masks[[g$id]], , drop = FALSE], 2, median) else setNames(rep(NA_real_, ncol(exprs(f))), channel_names(f))
       list(id=g$id, name=g$name, parent=g$parent, count=count, percentParent=if(parent) 100*count/parent else NULL,
@@ -456,7 +480,7 @@ worksheet_plot <- function(entry, card, s, p=NULL, storage=NULL) {
   if(!mode %in% c("histogram","cdf")) in_view <- in_view & y[pool]>=yr[1] & y[pool]<=yr[2]
   visible <- pool[if (is.null(zoom)) finite_axes else in_view]
   shown_count <- length(visible)
-  normal_points <- min(12000L, shown_count)
+  normal_points <- if(isTRUE(card$allDots)) shown_count else min(12000L, shown_count)
   n_points <- if (dot_percent==0 || !normal_points) 0L else max(1L, round(normal_points*dot_percent/100))
   index <- if (n_points==shown_count) visible else if (!n_points) integer() else if (n_points==1L) visible[ceiling(shown_count/2)] else
     visible[round(seq(1, shown_count, length.out=n_points))]
@@ -510,7 +534,7 @@ worksheet_plot <- function(entry, card, s, p=NULL, storage=NULL) {
   }
   axis_eligible <- function(g) {
     sample_ok <- identical(g$sampleId,s$id)||identical(g$scope,"global")
-    if(!sample_ok || !identical(g$x$channel,card$x$channel))return(FALSE)
+    if(identical(g$type,"boolean") || !sample_ok || !identical(g$x$channel,card$x$channel))return(FALSE)
     if(mode %in% c("histogram","cdf"))return(identical(g$type,"range"))
     !identical(g$type,"range") && identical(g$y$channel,card$y$channel)
   }
@@ -561,7 +585,7 @@ worksheet_plot <- function(entry, card, s, p=NULL, storage=NULL) {
         autoXRange=as.list(auto_xr),autoYRange=as.list(auto_yr),xTicks=axis_ticks(card$x,xr),yTicks=if(mode %in% c("histogram","cdf")) list() else axis_ticks(card$y,yr),
        points=list(),gateAxisMaps=gate_axis_maps(eligible_gates,card,xr,yr),xValues=I(if(length(index)) unname(render_x[index]) else numeric()),yValues=I(if(length(index)) unname(render_y[index]) else numeric()),pointDensity=I(point_density),pointColors=I(point_colors),displayGateIds=as.list(display_ids),
        histogram=histogram,histogramSeries=histogram_series,cdf=cdf,density=density,shown=if(mode %in% c("density","contour","zebra","histogram","cdf")) shown_count else length(index),total=length(pool),excluded=excluded,
-       dotSize=card$dotSize %||% 1.6,dotOpacity=card$dotOpacity %||% .6,dotPercent=dot_percent,
+       dotSize=card$dotSize %||% 1.6,dotOpacity=card$dotOpacity %||% .6,dotPercent=dot_percent,allDots=isTRUE(card$allDots),
        color=card$color %||% "#146b8c",smoothing=card$smoothing %||% TRUE,showOutliers=card$showOutliers %||% TRUE,
        contourPercent=card$contourPercent %||% 10,bins=card$bins %||% if(mode=="histogram")256 else 128,histogramNormalize=card$histogramNormalize %||% "count",histogramSmoothing=card$histogramSmoothing %||% identical(mode,"histogram"),compensationEnabled=isTRUE(s$compensation$enabled),compensation=s$compensation)
 }
@@ -651,7 +675,7 @@ print_channel_label <- function(sample, channel) {
   match <- Filter(function(item) identical(item$id, channel), entries)
   if (!length(match)) return(channel)
   label <- as.character(match[[1]]$label %||% channel)
-  if (!nzchar(label) || identical(label, channel)) channel else label
+  if (!nzchar(label) || label %in% c(channel, paste(channel, channel, sep=" · "))) channel else label
 }
 
 draw_histograms <- function(card,d,compact=FALSE) {
@@ -804,7 +828,7 @@ draw_child_gates <- function(card,d,project,statistics=list(),auto_font=FALSE) {
   shown_ids <- unlist(d$displayGateIds %||% list(),use.names=FALSE)
   seen_groups <- character()
   for(g in Filter(function(g) g$id %in% shown_ids&&(identical(g$sampleId,d$sampleId)||identical(g$scope,"global")),project$gates %||% list())) {
-    if(!identical(g$x$channel,card$x$channel) || (g$type!="range" && !identical(g$y$channel,card$y$channel))) next
+    if(identical(g$type,"boolean") || !identical(g$x$channel,card$x$channel) || (g$type!="range" && !identical(g$y$channel,card$y$channel))) next
     g <- project_gate_geometry(g,card,d)
     if(g$type=="range") {
       if(d$mode %in% c("histogram","cdf")) {
@@ -1030,8 +1054,7 @@ draw_compensation_widget <- function(widget, project, fallback_sample_id) {
     plot.new(); text(.5,.5,"Compensation sample unavailable"); return(invisible())
   }
   sample <- matches[[1]]; config <- sample$compensation
-  if(identical(widget$draftSampleId,sample$id) && !is.null(widget$displayCompensation))
-    config <- widget$displayCompensation
+  # The PDF must use exactly the matrix used by the analysis.
   channels <- unlist(config$channels %||% list(),use.names=FALSE)
   visible <- if(is.null(widget$visibleChannels)) channels else unlist(widget$visibleChannels,use.names=FALSE)
   indices <- which(channels %in% visible)
@@ -1043,16 +1066,29 @@ draw_compensation_widget <- function(widget, project, fallback_sample_id) {
     text(.5,.52,"表示する蛍光がありません",cex=.76)
     return(invisible())
   }
-  row_y <- seq(.78,.18,length.out=length(indices))
-  col_x <- seq(.40,.96,length.out=length(indices))
-  label_cex <- max(.38,min(.7,.72-.012*length(indices)))
-  labels <- vapply(channels,function(channel)print_channel_label(sample,channel),"")
-  text(.03,row_y,labels[indices],adj=0,cex=label_cex)
-  text(col_x,rep(.86,length(indices)),labels[indices],srt=45,adj=1,cex=label_cex)
+  # Reserve a separate header band. Never rotate labels through numeric cells.
+  n <- length(indices)
+  labels <- vapply(channels[indices],function(channel)print_channel_label(sample,channel),"")
+  dx <- .64/n
+  col_x <- .34 + (seq_len(n)-.5)*dx
+  label_cex <- min(.7,.72*dx/strwidth("M"),.055/strheight("M"))
+  vertical <- any(strwidth(labels,cex=label_cex) > .94*dx)
+  top <- if(vertical) .67 else .82
+  dy <- (top-.06)/n
+  row_y <- top - (seq_len(n)-.5)*dy
+  label_cex <- min(label_cex,.62*dy/strheight("M"))
+  text(.03,row_y,vapply(labels,fit_pdf_text,"",width=.29,cex=label_cex),adj=0,cex=label_cex)
+  if(vertical) {
+    header_width <- .28*par("pin")[2]/par("pin")[1]
+    text(col_x,.69,vapply(labels,fit_pdf_text,"",width=header_width,cex=label_cex),
+         srt=90,adj=c(0,.5),cex=label_cex)
+  } else text(col_x,.88,labels,cex=label_cex)
+  numbers <- formatC(values[indices,indices,drop=FALSE]*100,format="f",digits=2)
+  value_cex <- min(.65,.86*dx/max(strwidth(numbers)),.6*dy/strheight("0"))
   for(i in seq_along(indices)) for(j in seq_along(indices)) {
     x <- col_x[j]; y <- row_y[i]
-    rect(x-.035,y-.025,x+.035,y+.025,border="#d5dee5",col=if(i==j)"#edf2f6"else"white")
-    text(x,y,formatC(values[indices[i],indices[j]]*100,format="f",digits=2),cex=.58)
+    rect(x-dx/2,y-dy/2,x+dx/2,y+dy/2,border="#d5dee5",col=if(i==j)"#edf2f6"else"white")
+    text(x,y,numbers[i,j],cex=value_cex)
   }
 }
 
@@ -1093,6 +1129,7 @@ export_print_pages <- function(req,data,cards,widgets) {
     # Draw intersecting items at their full worksheet size on an expanded
     # temporary canvas. The PDF host crops that canvas back to the A4 page, so
     # off-page parts are clipped instead of causing the whole card to vanish.
+    if (report && !length(page_items)) next
     item_lefts <- vapply(page_items,function(item)(item$value$left %||% 0)-left,0.0)
     item_tops <- vapply(page_items,function(item)(item$value$top %||% 0)-top,0.0)
     item_rights <- item_lefts+vapply(page_items,width_of,0.0)
@@ -1106,7 +1143,7 @@ export_print_pages <- function(req,data,cards,widgets) {
     # Preserve worksheet element order when painting overlapping items. Sorting
     # by position changes their stacking order relative to the canvas and can
     # cover most of an earlier plot when cards overlap.
-    file <- tempfile(pattern="flowdesk-page-",tmpdir=dirname(req$path),fileext=".pdf")
+    file <- tempfile(pattern="flowdesk-page-",tmpdir=req$pageDirectory %||% dirname(req$path),fileext=".pdf")
     files <- c(files,file)
     page_count <- page_count + 1L
     paper_width_in <- if(portrait)210/25.4 else 297/25.4
@@ -1158,6 +1195,7 @@ export_print_pages <- function(req,data,cards,widgets) {
       paper_height_in*72
     ))
   }
+  if (!length(files)) fail("No printable items. Check the selected output and A4 frames.")
   success <- TRUE
   missing <- Filter(function(card)isTRUE(card$reportPopulationMissing),cards)
   list(path=req$path,pageFiles=as.list(files),pageCrops=page_crops,pages=page_count,

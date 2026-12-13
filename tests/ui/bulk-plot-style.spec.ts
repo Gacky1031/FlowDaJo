@@ -11,11 +11,14 @@ test("bulk plot styles change only edited fields, support undo and zoom below 50
   await expect(page.locator(".statistics")).toContainText("16,000", { timeout: 30_000 });
   await page.locator("[data-duplicate]").first().click();
   await expect(page.locator(".plot-card")).toHaveCount(2);
-  await page.locator("[data-mode]").last().selectOption("histogram");
   await page.locator("[data-plot-options]").last().click();
   let dialog = page.getByRole("dialog", { name: "プロット表示設定", exact: true });
   await dialog.locator('[name="dotSize"]').fill("3.5");
   await dialog.getByRole("button", { name: "表示設定を適用" }).click();
+  await page.locator("[data-mode]").last().selectOption("histogram");
+  await page.locator("[data-plot-options]").last().click();
+  await expect(dialog.locator('[name="dotSize"]')).toBeHidden();
+  await dialog.getByRole("button", { name: "キャンセル" }).click();
   for (const box of await page.locator("[data-select-card]").all()) await box.check();
   await page.locator(".plot-card .grip").first().click({ button: "right" });
   await page.getByRole("menuitem", { name: "選択した2プロットの表示設定…", exact: true }).click();

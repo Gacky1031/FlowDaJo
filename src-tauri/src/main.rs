@@ -81,6 +81,11 @@ async fn prepare_pdf_preview(app: tauri::AppHandle, payload: Value) -> Result<Va
 }
 
 #[tauri::command]
+fn cancel_pdf_preview() {
+    worker::cancel_preview();
+}
+
+#[tauri::command]
 async fn commit_pdf_preview(preview_id: String, path: String) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || preview::commit(&preview_id, &PathBuf::from(path)))
         .await.map_err(|e| e.to_string())?
@@ -113,7 +118,7 @@ fn main() {
             .status();
     }    tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .invoke_handler(tauri::generate_handler![request, prepare_pdf_preview, commit_pdf_preview, release_pdf_preview])
+        .invoke_handler(tauri::generate_handler![request, prepare_pdf_preview, cancel_pdf_preview, commit_pdf_preview, release_pdf_preview])
         .build(tauri::generate_context!())
         .expect("Failed to run FlowDaJo")
         .run(|_, event| {

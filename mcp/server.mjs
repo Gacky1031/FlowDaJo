@@ -55,6 +55,7 @@ const plot = z.object({
   left: z.number().nonnegative().default(24), top: z.number().nonnegative().default(24),
   width: z.number().min(280).default(344), height: z.number().min(270).default(314),
   dotSize: z.number().min(0.5).max(8).optional(), dotOpacity: z.number().min(0.05).max(1).optional(),
+  allDots: z.boolean().optional(),
   dotPercent: z.number().min(0).max(100).optional(),
   zoomRegion: z.object({ x: axis, y: axis.optional() }).optional(),
   bins: z.number().int().min(16).max(256).optional(),
@@ -159,6 +160,23 @@ tool("put_gate", "Create/update a gate by id; global is default. Coordinates use
   if (gate.type==="polygon" && !gate.vertices) throw new Error("Polygon vertices required");
   if (gate.type==="quadrant" && (!gate.center || !gate.quadrant)) throw new Error("Quadrant center and quadrant required");
   const p=structuredClone(current());
+  p.gates=[...p.gates.filter(g=>g.id!==gate.id),gate];
+  await validate(p); project=p; return gate;
+});
+tool("put_boolean_gate", "Combine populations by ID with and/or and per-term not. The result is restricted to the parent. Use one negated term for NOT, or reference other Boolean populations to nest conditions.", {
+  id:z.string().min(1).refine(v=>v!=="root"), name:z.string().min(1), sampleId:z.string(),
+  parent:z.string().default("root"), scope:z.enum(["global","sample"]).default("global"),
+  operator:z.enum(["and","or"]), terms:z.array(z.object({id:z.string().min(1),not:z.boolean().default(false)})).min(1)
+}, async ({operator,terms,...fields}) => {
+  sample(fields.sampleId);
+  const p=structuredClone(current());
+  const first=p.gates.find(g=>g.id===terms[0].id);
+  if(!first) throw Error("Unknown input population");
+  const old=p.gates.find(g=>g.id===fields.id);
+  if(old && old.type!=="boolean") throw Error("Gate ID already used by a geometric gate");
+  const gate={...old,...fields,type:"boolean",logic:{operator,terms},x:first.x,y:first.y};
+  if(p.gates.some(g=>g.id!==gate.id && g.name===gate.name && g.parent===gate.parent &&
+     (gate.scope==="global" || g.scope==="global" || gate.sampleId===g.sampleId))) throw Error("Duplicate population name");
   p.gates=[...p.gates.filter(g=>g.id!==gate.id),gate];
   await validate(p); project=p; return gate;
 });

@@ -12,7 +12,8 @@ test("MCP stdio real R: tools, edits, validation rollback, exports and desktop J
   let stderr=""; transport.stderr?.on("data",v=>stderr+=v);
   try {
     await client.connect(transport);
-    const tools=await client.listTools(); assert.equal(tools.tools.length,11);
+    const tools=await client.listTools(); assert.equal(tools.tools.length,12);
+    assert.ok(tools.tools.some(tool => tool.name==="put_boolean_gate"));
     async function call(name,args={}) {
       const r=await client.callTool({name,arguments:args},undefined,{timeout:150000});
       assert.ok(!r.isError,JSON.stringify(r)); return JSON.parse(r.content[0].text);
@@ -34,6 +35,12 @@ test("MCP stdio real R: tools, edits, validation rollback, exports and desktop J
     const bad=await client.callTool({name:"put_gate",arguments:{id:"g1",name:"Bad",sampleId:sid,parent:"g1",type:"rectangle",x,y,bounds:[...xr,...yr]}});
     assert.equal(bad.isError,true);
     assert.equal((await call("get_project")).gates[0].name,"Cells");
+    const formula={id:"b1",name:"Outside",sampleId:sid,operator:"and",terms:[{id:"g1",not:true}]};
+    await call("put_boolean_gate",formula);
+    assert.equal((await call("analyze",{sampleId:sid})).stats.find(s=>s.id==="b1").count,0);
+    const loop=await client.callTool({name:"put_boolean_gate",arguments:{...formula,terms:[{id:"b1"}]}});
+    assert.equal(loop.isError,true);
+    assert.equal((await call("get_project")).gates.find(g=>g.id==="b1").logic.terms[0].id,"g1");
     const comp=p.samples[0].compensation;
     await call("set_compensation",{sampleId:sid,...comp});
     const wrong=await client.callTool({name:"put_worksheet",arguments:{id:"bad",name:"Bad",mode:"normal",sampleId:sid,plots:[{id:"b",sampleId:"active",x,y}]}});

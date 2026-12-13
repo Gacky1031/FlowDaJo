@@ -112,8 +112,8 @@ default_plots <- function(ch) {
   lapply(seq_along(pairs), function(i) list(id = paste0("plot", i), x = axis_default(ch[pairs[[i]][1]]), y = axis_default(ch[pairs[[i]][2]])))
 }
 
-gate_masks <- function(f, gates) {
-  n <- nrow(exprs(f)); masks <- list(root = rep(TRUE, n)); visiting <- character()
+gate_masks <- function(f, gates, reuse = list()) {
+  n <- nrow(exprs(f)); masks <- c(list(root = rep(TRUE, n)), reuse); visiting <- character()
   ids <- vapply(gates, function(g) g$id, "")
   if (anyDuplicated(ids) || "root" %in% ids || any(!nzchar(ids))) fail("Duplicate or invalid gate identifiers")
   evaluate <- function(id) {
@@ -121,7 +121,35 @@ gate_masks <- function(f, gates) {
     if (id %in% visiting) fail("Gate hierarchy contains a cycle")
     ix <- match(id, ids); if (is.na(ix)) fail(paste("Missing parent gate:", id))
     visiting <<- c(visiting, id); g <- gates[[ix]]
+    if (identical(g$scope, "global")) {
+      deps <- c(g$parent %||% "root", if (identical(g$type,"boolean")) vapply(g$logic$terms,function(t)t$id,""))
+      if (any(vapply(gates[ids %in% deps],function(dep)!identical(dep$scope,"global"),FALSE)))
+        fail("Global gates cannot depend on individual gates")
+    }
     parent <- evaluate(g$parent %||% "root")
+    if (identical(g$type, "boolean")) {
+      op <- g$logic$operator
+      terms <- g$logic$terms
+      if (!(identical(op, "and") || identical(op, "or")) || !is.list(terms) || !length(terms))
+        fail("Boolean gate requires AND or OR and at least one population")
+      refs <- vapply(terms, function(term) {
+        if (!is.character(term$id) || length(term$id) != 1L || !nzchar(term$id) ||
+            !(is.null(term$not) || identical(term$not, TRUE) || identical(term$not, FALSE)))
+          fail("Invalid Boolean gate input")
+        term$id
+      }, "")
+      if (anyDuplicated(refs) || "root" %in% refs) fail("Duplicate or invalid Boolean gate input")
+      # A complement is always restricted to this gate's parent population.
+      inside <- rep(identical(op, "and"), n)
+      for (i in seq_along(terms)) {
+        mask <- evaluate(refs[i])
+        if (isTRUE(terms[[i]]$not)) mask <- !mask
+        inside <- if (op == "and") inside & mask else inside | mask
+      }
+      masks[[id]] <<- parent & inside
+      visiting <<- setdiff(visiting, id)
+      return(masks[[id]])
+    }
     xv <- axis_values(f, g$x)
     # flowFrame rejects a constant synthetic parameter range, so provide a
     # harmless finite ramp for the unused y coordinate of a 1-D range gate.
@@ -354,6 +382,26 @@ export_pdf <- function(p, storage, path) {
   list(path = normalizePath(path, winslash = "/"), samples = length(results))
 }
 
+# Keep a bounded set of previous revisions in the application's local cache.
+# Only desktop project saves opt in. No FCS data is copied.
+backup_dir <- function(req) {
+  key <- normalizePath(req$path, winslash="/", mustWork=FALSE)
+  if (.Platform$OS.type == "windows") key <- tolower(key)
+  tmp <- tempfile(tmpdir=req$storage)
+  on.exit(unlink(tmp), add=TRUE)
+  writeBin(charToRaw(enc2utf8(key)), tmp)
+  file.path(req$storage, "project-backups", unname(tools::md5sum(tmp)))
+}
+backup_files <- function(directory) {
+  sort(list.files(directory, pattern="^[0-9]{17}-[0-9a-f]{32}[.]json$", full.names=TRUE), decreasing=TRUE)
+}
+project_hash <- function(path) {
+  if (!file.exists(path)) return("")
+  hash <- unname(tools::md5sum(path))
+  if (is.na(hash)) fail("Cannot read the current project file.")
+  hash
+}
+
 dispatch <- function(req) {
   dir.create(req$storage, showWarnings = FALSE, recursive = TRUE)
   switch(req$action,
@@ -380,17 +428,44 @@ dispatch <- function(req) {
         fail("Invalid worksheet template")
       t
     },
+    backup_history = {
+      files <- backup_files(backup_dir(req))
+      list(versions=unname(lapply(files, function(path)
+        list(path=path, time=round(as.numeric(file.mtime(path))*1000)))))
+    },
     save = {
       if (!grepl("\\.json$", req$path, ignore.case=TRUE)) fail("Project output must end in .json")
       p <- check_project(req$project); p$engine <- version_info()
+      original <- project_hash(req$path)
+      if (!is.null(req$expectedVersion) && !identical(original, req$expectedVersion))
+        fail("保存先が別の操作で変更または削除されています。上書きを中止しました。「別名で保存」で解析を保護してください。")
       tmp <- tempfile(tmpdir = dirname(req$path))
       on.exit(if(file.exists(tmp)) unlink(tmp), add = TRUE)
       jsonlite::write_json(p, tmp, auto_unbox = TRUE, null = "null", pretty = TRUE, digits = 16)
+      upcoming <- project_hash(tmp)
+      if (isTRUE(req$keepBackup) && nzchar(original)) {
+        dir <- backup_dir(req)
+        dir.create(dir, recursive=TRUE, showWarnings=FALSE)
+        stamp <- gsub("[^0-9]", "", format(Sys.time(), "%Y%m%d%H%M%OS3", tz="UTC"))
+        dest <- file.path(dir, paste0(stamp,"-",original,".json"))
+        if (!file.exists(dest) && (!file.copy(req$path, dest) || !identical(project_hash(dest),original))) {
+          unlink(dest)
+          fail("バックアップを作成できないため上書きを中止しました。別名で保存してください。")
+        }
+        files <- backup_files(dir)
+        if (length(files)>5) unlink(files[-(1:5)])
+      }
+      if (!identical(original,project_hash(req$path))) fail("保存中にファイルが変更されました。別名で保存してください。")
       if (!file.rename(tmp, req$path)) fail("Cannot replace project file. Check its permissions or close other editors.")
-      list(path = req$path)
+      list(path = req$path, fileVersion=upcoming)
     },
     load = {
+      revision <- project_hash(req$path)
       p <- check_project(jsonlite::read_json(req$path, simplifyVector = FALSE))
+      if (isTRUE(req$withVersion)) {
+        if (!identical(revision,project_hash(req$path))) fail("解析を開く間にファイルが変更されました。再度開いてください。")
+        p$fileVersion <- revision
+      }
       p$savedAt <- p$savedAt %||% round(as.numeric(file.mtime(req$path)) * 1000)
       for (i in seq_along(p$samples)) {
         s <- p$samples[[i]]

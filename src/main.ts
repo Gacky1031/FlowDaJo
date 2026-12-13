@@ -32,6 +32,8 @@ import {
   migrate,
   ensureDivaWorksheetDefaults,
   deleteBranch,
+  remapBoolean,
+  booleanConflict,
   oneDimensional,
   plotModes,
   scaleLabel,
@@ -48,6 +50,7 @@ import {
   captureImportedAxes,
   remapGateLabelPositions,
 } from "./model";
+import { booleanDialog } from "./boolean-gate";
 import { LatestJob } from "./jobs";
 import { draw, overlay, gestures } from "./plot";
 import { projectGatePoint } from "./gate-projection";
@@ -68,6 +71,8 @@ import { describeAnalysis, identifyProject, newSourceFiles, pathKey, projectSour
 import { chooseWorkflow, type WorkflowChoice } from "./workflow-dialog";
 import { reconcileDivaRevision, type DivaImport } from "./diva-refresh";
 import { workspaceToolbar, startScreen } from "./workspace-navigation";
+import { pageSize as printPageSize, placeWidget, printChecks, updateReviews, reviewLabel } from "./worksheet-tools";
+import { putRecovery, deleteRecovery, pendingRecoveries, recoveryKey } from "./recovery-store";
 import "./style.css";
 const app = document.querySelector<HTMLDivElement>("#app")!;
 let project: Project = migrate({
@@ -87,6 +92,7 @@ let sampleId = "",
   pending = false,
   gesture = false,
   operation = false;
+let gatePointer = false;
 let gateScopeMode: "global" | "sample" = "global";
 let gateFilter: "all" | "global" | "sample" = "all";
 let focusedCard = "";
@@ -106,23 +112,16 @@ let sampleSidebarWidth = (() => {
     return Number.isFinite(saved) && saved >= 220 && saved <= 700 ? saved : 220;
   } catch { return 220; }
 })();
-const compensationDrafts = new Map<string, Compensation>();
-const compensationDraftKey = (widget: CompensationWidget, target: Sample) => `${widget.id}\u0000${target.id}`;
-function compensationDraft(widget: CompensationWidget, target: Sample): Compensation {
-  const key = compensationDraftKey(widget, target);
-  let draft = compensationDrafts.get(key);
-  if (!draft) {
-    draft = structuredClone(target.compensation);
-    compensationDrafts.set(key, draft);
-  }
-  return draft;
+function compensationDraft(target: Sample): Compensation {
+  return target.compensationDraft ?? target.compensation;
 }
-const printPageSize = (page: Pick<PrintPage, "orientation" | "scale">) => {
-  const scale = page.scale ?? 1;
-  return page.orientation === "portrait"
-    ? { width: a4Page.short * scale, height: a4Page.long * scale }
-    : { width: a4Page.long * scale, height: a4Page.short * scale };
-};
+function resetTargets(widget: CompensationWidget) {
+  delete widget.targetSampleIds;
+  delete widget.targetSourceId;
+}
+function draftCount() {
+  return project.samples.filter(s => s.compensationDraft).length;
+}
 function printPageMarkup(page: PrintPage, index: number) {
   const { width, height } = printPageSize(page);
   const label = page.orientation === "portrait" ? "縦" : "横";
@@ -224,13 +223,14 @@ function wirePrintPages(board: HTMLElement) {
     corner.onpointerdown = (event) => startDrag(event, corner.dataset.printResize!, "resize");
   });
 }
+let fileVersion: string | undefined;
 let projectPath: string | null = null,
   status = "R / flowCore に接続中…",
   failed = false;
 let data: WorksheetResult = { plots: {}, stats: {}, errors: {}, workerPid: 0 };
 let history: Project[] = [],
   future: Project[] = [];
-const recoveryKey = "flowdesk-unsaved-project-v1";
+let recoverySlot = recoveryKey();
 let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
 let recoveryStorageFailed = false;
 let currentRecent: RecentAnalysis | undefined;
@@ -342,6 +342,10 @@ function updatePlotSelectionControls() {
     button.textContent = allSelected ? "選択解除" : "全項目選択";
     button.setAttribute("aria-pressed", String(allSelected));
   }
+  document.querySelectorAll<HTMLButtonElement>("[data-remove]").forEach(button => {
+    button.title = selectedCards.has(button.dataset.remove ?? "") && selectedWorksheetItems().length > 1
+      ? `選択した${selectedWorksheetItems().length}項目を削除` : "プロットを削除";
+  });
   const info = document.querySelector<HTMLElement>("#selection-info");
   if (info) {
     info.textContent = selectedCards.size || selectedWidgets.size
@@ -351,6 +355,11 @@ function updatePlotSelectionControls() {
   const alignmentMenu = document.querySelector<HTMLDetailsElement>("#align-items-menu");
   const alignmentSummary = alignmentMenu?.querySelector<HTMLElement>("summary");
   const alignable = selectedWorksheetItems().length >= 2;
+  if (alignmentMenu) alignmentMenu.hidden = !alignable;
+  const size = document.getElementById("batch-size");
+  if (size) size.hidden = selectedCards.size < 2;
+  const compare = document.getElementById("compare-selection");
+  if (compare) compare.hidden = !selectedCards.size && !selectedWidgets.size;
   alignmentMenu?.classList.toggle("disabled", !alignable);
   if (alignmentSummary) {
     alignmentSummary.setAttribute("aria-disabled", String(!alignable));
@@ -360,14 +369,28 @@ function updatePlotSelectionControls() {
     button.disabled = !alignable;
   });
   document.querySelectorAll<HTMLButtonElement>("[data-remove-widget]").forEach((button) => {
-    const label = selectedWidgets.has(button.dataset.removeWidget ?? "") && selectedWidgets.size > 1
+    const label = selectedWidgets.has(button.dataset.removeWidget ?? "") && selectedCards.size
+      ? `選択した${selectedWorksheetItems().length}項目を削除`
+      : selectedWidgets.has(button.dataset.removeWidget ?? "") && selectedWidgets.size > 1
       ? `選択した${selectedWidgets.size}ウィジェットを削除`
       : button.closest(".compensation-widget") ? "Compensationウィジェットを削除" : "統計ウィジェットを削除";
     button.title = label;
     button.setAttribute("aria-label", label);
   });
 }
+function clearGateSelection() {
+  selectedGates.clear();
+  selectedGate = "";
+  gateSelectionAnchor = null;
+  syncGateSelection();
+}
+function clearSelections() {
+  selectedCards.clear();
+  selectedWidgets.clear();
+  clearGateSelection();
+}
 function syncWorksheetSelection() {
+  clearGateSelection();
   document.querySelectorAll<HTMLInputElement>("[data-select-card]").forEach((input) => {
     const selected = selectedCards.has(input.dataset.selectCard ?? "");
     input.checked = selected;
@@ -555,7 +578,7 @@ function normalizeWorksheetPlots(ws = sheet()) {
       delete p.histogramControl;
     }
     for (const widget of ws.widgets ?? []) {
-      if (isStatisticsWidget(widget)) widget.sampleId = "active";
+      widget.sampleId = "active";
     }
   } else {
     // A Normal worksheet stores a concrete sample on every plot.
@@ -564,8 +587,7 @@ function normalizeWorksheetPlots(ws = sheet()) {
         p.sampleId = fallback;
     }
     for (const widget of ws.widgets ?? []) {
-      if (isStatisticsWidget(widget) &&
-          (widget.sampleId === "active" || !project.samples.some((s) => s.id === widget.sampleId)))
+      if (widget.sampleId === "active" || !project.samples.some((s) => s.id === widget.sampleId))
         widget.sampleId = fallback;
     }
   }
@@ -707,18 +729,21 @@ function recoveryEnabled() {
   const test = window as Window & { __FLOWDESK_TEST_BRIDGE__?: boolean; __FLOWDESK_TEST_RECOVERY__?: boolean };
   return isTauri() && (!test.__FLOWDESK_TEST_BRIDGE__ || !!test.__FLOWDESK_TEST_RECOVERY__);
 }
-function writeRecovery() {
-  if (!recoveryEnabled() || !dirty) return;
+async function writeRecovery() {
+  if (!recoveryEnabled() || !dirty) return true;
   try {
-    localStorage.setItem(recoveryKey, JSON.stringify({
+    await putRecovery(recoverySlot, {
       schema: "flowdesk-recovery/1", savedAt: Date.now(), project: clone(),
-      projectPath, sampleId,
-    }));
+      projectPath, sampleId, fileVersion,
+    });
+    recoveryStorageFailed = false;
+    return true;
   } catch (error) {
     if (!recoveryStorageFailed) {
       recoveryStorageFailed = true;
       message(`未保存の復旧用データを記録できません: ${String(error)}`, true);
     }
+    return false;
   }
 }
 function scheduleRecovery() {
@@ -729,29 +754,32 @@ function scheduleRecovery() {
 function clearRecovery() {
   if (recoveryTimer) clearTimeout(recoveryTimer);
   recoveryTimer = undefined;
-  try { localStorage.removeItem(recoveryKey); } catch { /* Storage may be disabled. */ }
+  const key = recoverySlot;
+  recoverySlot = recoveryKey();
+  if (recoveryEnabled()) void deleteRecovery(key);
 }
 async function restoreRecovery() {
   if (!recoveryEnabled()) return;
-  let snapshot: { schema: string; savedAt: number; project: Project; projectPath: string | null; sampleId: string } | null = null;
-  try {
-    const raw = localStorage.getItem(recoveryKey);
-    if (raw) snapshot = JSON.parse(raw);
-  } catch { clearRecovery(); return; }
-  if (!snapshot) return;
-  if (snapshot.schema !== "flowdesk-recovery/1" || !snapshot.project ||
-      snapshot.project.schema !== "flowdesk-r/1" || !Array.isArray(snapshot.project.samples) ||
-      !Number.isFinite(snapshot.savedAt) || Date.now() - snapshot.savedAt > 30 * 86400000) {
-    clearRecovery(); return;
-  }
+  const entries = await pendingRecoveries();
+  if (!entries.length || dirty || operation || projectPath || project.samples.length) return;
+  const key = entries.length === 1 ? entries[0][0] :
+    await chooseWorkflow("未保存の解析を選択",entries.map(([value, s]) => ({
+      value, label:s.project.name, detail:new Date(s.savedAt).toLocaleString("ja-JP") + " · " + (s.projectPath ?? "未保存"),
+    })));
+  const snapshot = entries.find(([id]) => id === key)?.[1];
+  if (!snapshot || !key) return;
   const when = new Date(snapshot.savedAt).toLocaleString("ja-JP");
   if (!(await confirm(`前回の未保存ワークスペース（${when}）を復旧しますか？`, { title: "FlowDaJoの復旧" }))) {
-    clearRecovery(); return;
+    if (await confirm("この復旧用データを削除しますか？ キャンセルすると次の起動時にも選択できます。", { title:"復旧データの管理" }))
+      await deleteRecovery(key);
+    return;
   }
+  if (dirty || operation || projectPath || project.samples.length) return;
   try {
     jobs.invalidate();
     project = migrate(snapshot.project);
-    projectPath = snapshot.projectPath;
+    projectPath = snapshot.fileVersion ? snapshot.projectPath : null;
+    fileVersion = snapshot.fileVersion;
     currentRecent = projectPath ? recentAnalyses().find(r => pathKey(r.path) === pathKey(projectPath!)) : undefined;
     sampleId = project.samples.some((item) => item.id === snapshot!.sampleId) ? snapshot.sampleId : project.samples[0]?.id ?? "";
     activeCard = sheet().plots[0]?.id ?? "";
@@ -759,9 +787,9 @@ async function restoreRecovery() {
     data = { plots: {}, stats: {}, errors: {}, workerPid: data.workerPid };
     dirty = true;
     changed();
+    if (await writeRecovery()) await deleteRecovery(key);
     message("未保存のワークスペースを復旧しました。内容を確認して保存してください。");
   } catch (error) {
-    clearRecovery();
     message(`復旧用データを読み込めません: ${String(error)}`, true);
   }
 }
@@ -773,12 +801,15 @@ const compKey = (c: Sample["compensation"] | undefined) =>
         c.values.map((row) => row.map((v) => +v.toPrecision(10))),
       ])
     : "";
+let reviewBefore: Project | undefined;
 function remember() {
   editRevision++;
   history.push(clone());
+  reviewBefore = history.at(-1);
   if (history.length > 40) history.shift();
   future = [];
   dirty = true;
+  scheduleRecovery();
 }
 function message(text: string, error = false) {
   status = text;
@@ -792,6 +823,8 @@ function statusBar() {
     badge.textContent = dirty ? "未保存の変更" : projectPath
       ? "保存済み" + (savedAt ? " " + new Date(savedAt).toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" }) : "")
       : "保存先未設定";
+    const drafts = draftCount();
+    if (drafts) badge.textContent += " · Comp未適用 " + drafts + "件";
     badge.title = projectPath ?? "";
   }
   const f = document.querySelector("footer");
@@ -816,7 +849,7 @@ const jobs = new LatestJob<Record<string, unknown>, WorksheetResult>(
     if (!operation)
       status = failed
         ? "一部のプロットを表示できません。各カードのエラーを確認してください。"
-        : "更新完了 · 統計は全イベント / scatter表示は最大12,000";
+        : "更新完了 · 統計は全イベントで計算";
   },
   (error) => {
     message(String(error), true);
@@ -831,16 +864,25 @@ const jobs = new LatestJob<Record<string, unknown>, WorksheetResult>(
     if (!value && !gesture) paint();
   },
 );
+function analysisProject() {
+  // Only send analysis inputs to R. Layouts, notes and pending matrices stay in the UI.
+  return structuredClone({
+    schema: project.schema, name: project.name, gates: project.gates,
+    samples: project.samples.map(({compensationDraft, plots, review, ...s}) => s),
+  });
+}
 function analyze() {
   if (!sampleId) return;
   jobs.submit({
-    project: clone(),
+    project: analysisProject(),
     sampleId,
     plots: structuredClone(sheet().plots),
     widgets: structuredClone((sheet().widgets ?? []).filter(isStatisticsWidget)),
   });
 }
 function changed(calculate = true) {
+  if (reviewBefore && calculate) updateReviews(reviewBefore, project);
+  reviewBefore = undefined;
   for (const plot of sheet().plots) {
     if (plot.zoomRegion && !activePlotZoom(plot)) delete plot.zoomRegion;
   }
@@ -945,13 +987,14 @@ function compensationWidgetSample(widget: CompensationWidget) {
 }
 function compensationWidget(widget: CompensationWidget) {
   const source = compensationWidgetSample(widget);
-  const comp = source ? compensationDraft(widget, source) : undefined;
+  const comp = source ? compensationDraft(source) : undefined;
   const draftPending = !!source && JSON.stringify(comp) !== JSON.stringify(source.compensation);
-  const targets = widget.targetSampleIds ?? (source ? [source.id] : []);
+  const targets = widget.targetSourceId === source?.id && widget.targetSampleIds
+    ? widget.targetSampleIds : source ? [source.id] : [];
   const visibleChannels = comp?.channels.filter((channel) => widget.visibleChannels === undefined || widget.visibleChannels.includes(channel)) ?? [];
   const visibleIndices = visibleChannels.map((channel) => comp!.channels.indexOf(channel));
   const matrix = comp && comp.channels.length && visibleIndices.length
-    ? `<div class="matrix-wrap comp-widget-matrix"><table><thead><tr><th>Source ↓ / detector →</th>${visibleIndices.map((index) => `<th>${esc(comp.channels[index])}</th>`).join("")}</tr></thead><tbody>${visibleIndices.map((i) => `<tr><th>${esc(comp.channels[i] ?? "")}</th>${visibleIndices.map((j) => { const value = comp.values[i]?.[j] ?? 0; return `<td><input data-comp-matrix="${esc(widget.id)}" data-row="${i}" data-column="${j}" type="number" step="0.1" value="${+(value * 100).toFixed(6)}" ${i === j ? "disabled" : ""} aria-label="${esc(comp.channels[i] ?? "")} to ${esc(comp.channels[j] ?? "")} compensation percent"></td>`; }).join("")}</tr>`).join("")}</tbody></table></div>`
+    ? `<div class="matrix-wrap comp-widget-matrix"><table><thead><tr><th>Source ↓ / detector →</th>${visibleIndices.map((index) => `<th>${esc(comp.channels[index])}</th>`).join("")}</tr></thead><tbody>${visibleIndices.map((i) => `<tr><th>${esc(comp.channels[i] ?? "")}</th>${visibleIndices.map((j) => { const value = comp.values[i]?.[j] ?? 0; return `<td><input data-comp-matrix="${esc(widget.id)}" data-row="${i}" data-column="${j}" type="number" step="0.1" value="${comp.values[i]?.[j] == null || !Number.isFinite(value) ? "" : +(value * 100).toFixed(6)}" ${i === j ? "disabled" : ""} aria-label="${esc(comp.channels[i] ?? "")} to ${esc(comp.channels[j] ?? "")} compensation percent"></td>`; }).join("")}</tr>`).join("")}</tbody></table></div>`
     : comp && comp.channels.length
       ? '<p class="hint">表示する蛍光が選択されていません。</p>'
     : '<p class="hint">編集できる補償チャンネルがありません。</p>';
@@ -964,7 +1007,7 @@ function compensationWidget(widget: CompensationWidget) {
   const selectedSource = worksheetMode() === "global" ? "active" : widget.sampleId ?? (card() ? cardSample(card()!)?.id : sampleId) ?? "";
   const destinations = project.samples.map((target) => {
     const compatible = !!comp?.channels.length && comp.channels.every((channel) => target.channels.some((item) => item.id === channel));
-    const checked = targets.includes(target.id) || (widget.targetSampleIds === undefined && target.id === source?.id);
+    const checked = targets.includes(target.id);
     return `<label class="comp-target ${compatible ? "" : "incompatible"}" title="${compatible ? "" : "補償チャンネルが不足しています"}"><input type="checkbox" data-comp-target="${esc(widget.id)}" data-sample="${esc(target.id)}" ${checked ? "checked" : ""} ${compatible ? "" : "disabled"}><span>${esc(target.name)}</span>${target.id === source?.id ? '<small>編集中</small>' : ""}</label>`;
   }).join("");
   const presets = project.divaCompensations ?? [];
@@ -972,7 +1015,7 @@ function compensationWidget(widget: CompensationWidget) {
   const divaPresetControl = presets.length
     ? `<details class="comp-diva-presets"><summary>DIVA compensation preset · ${presets.length}</summary><label>DIVA行列<select data-diva-comp-preset="${esc(widget.id)}">${presets.map((item) => `<option value="${esc(item.id)}" ${item.id === preset?.id ? "selected" : ""}>${esc(item.name)} · ${esc(item.file)}</option>`).join("")}</select></label><button type="button" data-apply-diva-comp="${esc(widget.id)}">選択サンプルへ適用</button></details>`
     : "";
-  return `<section class="compensation-widget ${pending ? "stale" : ""} ${selectedWidgets.has(widget.id) ? "selected-widget" : ""}" data-compensation-widget="${esc(widget.id)}" style="left:${widget.left}px;top:${widget.top}px;width:${widget.width}px;height:${widget.height}px"><header class="statistics-widget-head" data-move="widget:${esc(widget.id)}"><label class="plot-select" title="一括操作の対象"><input type="checkbox" data-select-widget="${esc(widget.id)}" ${selectedWidgets.has(widget.id) ? "checked" : ""} aria-label="ウィジェットを一括操作の対象にする"></label><span class="grip">⠿</span><strong>Compensation</strong><span class="widget-sample">${esc(source?.name ?? "サンプルなし")}</span><button type="button" data-remove-widget="${esc(widget.id)}" title="Compensationウィジェットを削除" aria-label="Compensationウィジェットを削除">×</button></header><div class="compensation-widget-content"><div class="comp-widget-controls"><label>編集中<select data-comp-source="${esc(widget.id)}" ${sourceOptions.length ? "" : "disabled"}>${selectOptions(sourceOptions, selectedSource)}</select></label><label class="check"><input type="checkbox" data-comp-enabled="${esc(widget.id)}" ${comp?.enabled ? "checked" : ""}> 補正 ON</label><span class="comp-draft-status ${draftPending ? "pending" : ""}" data-comp-draft-status="${esc(widget.id)}">${draftPending ? "未適用" : "適用済み"}</span></div>${channelVisibility}${matrix}<fieldset class="comp-target-list"><legend>適用先（チェックしたサンプル）</legend><div>${destinations || '<p class="hint">サンプルがありません。</p>'}</div></fieldset><button type="button" class="primary" data-apply-comp-widget="${esc(widget.id)}" ${source && comp?.channels.length ? "" : "disabled"}>チェックしたサンプルへ適用</button>${divaPresetControl}</div><div class="resize-grip" data-resize="widget:${esc(widget.id)}" title="サイズを変更">◢</div></section>`;
+  return `<section class="compensation-widget ${pending ? "stale" : ""} ${selectedWidgets.has(widget.id) ? "selected-widget" : ""}" data-compensation-widget="${esc(widget.id)}" style="left:${widget.left}px;top:${widget.top}px;width:${widget.width}px;height:${widget.height}px"><header class="statistics-widget-head" data-move="widget:${esc(widget.id)}"><label class="plot-select" title="一括操作の対象"><input type="checkbox" data-select-widget="${esc(widget.id)}" ${selectedWidgets.has(widget.id) ? "checked" : ""} aria-label="ウィジェットを一括操作の対象にする"></label><span class="grip">⠿</span><strong>Compensation</strong><span class="widget-sample">${esc(source?.name ?? "サンプルなし")}</span><button type="button" data-remove-widget="${esc(widget.id)}" title="Compensationウィジェットを削除" aria-label="Compensationウィジェットを削除">×</button></header><div class="compensation-widget-content"><div class="comp-widget-controls"><label>編集中<select data-comp-source="${esc(widget.id)}" ${sourceOptions.length ? "" : "disabled"}>${selectOptions(sourceOptions, selectedSource)}</select></label><label class="check"><input type="checkbox" data-comp-enabled="${esc(widget.id)}" ${comp?.enabled ? "checked" : ""}> 補正 ON</label><span class="comp-draft-status ${draftPending ? "pending" : ""}" data-comp-draft-status="${esc(widget.id)}">${draftPending ? "未適用" : "適用済み"}</span><button type="button" data-discard-comp="${esc(widget.id)}" ${draftPending ? "" : "hidden"}>破棄</button></div>${channelVisibility}${matrix}<fieldset class="comp-target-list"><legend>適用先（チェックしたサンプル）</legend><div>${destinations || '<p class="hint">サンプルがありません。</p>'}</div></fieldset><button type="button" class="primary" data-apply-comp-widget="${esc(widget.id)}" ${source && comp?.channels.length ? "" : "disabled"}>チェックしたサンプルへ適用</button>${divaPresetControl}</div><div class="resize-grip" data-resize="widget:${esc(widget.id)}" title="サイズを変更">◢</div></section>`;
 }
 function statisticsWidget(widget: StatisticsWidget) {
   const targetSampleId = statisticsWidgetSampleId(widget);
@@ -1034,7 +1077,9 @@ function editStatisticsWidget(widget: StatisticsWidget) {
 }
 function tree() {
   const breadcrumb = sampleId ? `<div class="population-breadcrumb" title="選択中の集団">${esc(["All events", ...pathFor(project, project.selectedGate || "root", sampleId)].join(" / "))}</div>` : "";
-  return breadcrumb + project.samples
+  const done = project.samples.filter(s => s.review === "done").length;
+  const progress = sample() ? `<div class="review-tools"><button id="mark-reviewed" title="選択中のサンプルの確認状態を変更">${sample()!.review === "done" ? "完了を解除" : "✓ 完了にする"}</button><button id="next-review" title="次の未完了サンプルへ (Alt + ↓)">次へ ↓</button><small>${done}/${project.samples.length} 完了</small></div>` : "";
+  return progress + breadcrumb + project.samples
     .map((s) => {
       const gateVisible = (g: Gate) =>
         gateFilter === "all" || gateScope(g) === gateFilter;
@@ -1056,7 +1101,7 @@ function tree() {
           ),
           stat = data.stats[s.id]?.find((st) => st.id === id);
         return (
-          `<div class="population ${g && !gateMatches(g) ? "context-only" : ""} ${selectedGates.has(id) ? "selected-gate" : ""} ${sampleId === s.id && project.selectedGate === id ? "selected" : ""}" aria-selected="${selectedGates.has(id)}" draggable="true" data-pop="${esc(id)}" data-sample="${esc(s.id)}" style="padding-left:${12 + depth * 16}px" title="${esc(["All events", ...(g ? pathFor(project, g.id, s.id) : [])].join(" / "))}"><span>◇ ${esc(g?.name ?? "All events")}</span>${g ? `<i class="scope-badge">${gateScope(g) === "global" ? "全体" : "個別"}</i>` : ""}<small>${pending ? "…" : fmt(stat?.count)}</small></div>` +
+          `<div class="population ${g && !gateMatches(g) ? "context-only" : ""} ${selectedGates.has(id) ? "selected-gate" : ""} ${sampleId === s.id && project.selectedGate === id ? "selected" : ""}" aria-selected="${selectedGates.has(id)}" draggable="true" data-pop="${esc(id)}" data-sample="${esc(s.id)}" style="padding-left:${12 + depth * 16}px" title="${esc(["All events", ...(g ? pathFor(project, g.id, s.id) : [])].join(" / "))}"><span>${g?.type === "boolean" ? "ƒ" : "◇"} ${esc(g?.name ?? "All events")}</span>${g ? `<i class="scope-badge">${gateScope(g) === "global" ? "全体" : "個別"}</i>` : ""}<small>${pending ? "…" : fmt(stat?.count)}</small></div>` +
           project.gates
             .filter(
               (g) =>
@@ -1068,7 +1113,7 @@ function tree() {
             .join("")
         );
       };
-      return `<div class="sample-group" data-sample-name="${esc(s.name)}"><button class="sample ${s.id === sampleId ? "selected" : ""}" type="button" draggable="true" data-sample="${esc(s.id)}" title="${esc(s.name)} · クリックで選択、↑↓キーで移動、ドラッグで並び替え"><span class="sample-drag-handle" aria-hidden="true">⠿</span> ${esc(s.name)}<small>${fmt(s.events)} events · ${s.compensation.enabled ? "Comp ON" : "Comp OFF"}</small></button>${s.id === sampleId ? nodes("root", 0) : ""}</div>`;
+      return `<div class="sample-group" data-sample-name="${esc(s.name)}"><button class="sample ${s.id === sampleId ? "selected" : ""}" type="button" draggable="true" data-sample="${esc(s.id)}" title="${esc(s.name)} · クリックで選択、↑↓キーで移動、ドラッグで並び替え"><span class="sample-drag-handle" aria-hidden="true">⠿</span> ${esc(s.name)}<small><span class="review-status" data-review="${esc(s.review ?? "new")}">${reviewLabel(s)}</span> · ${fmt(s.events)} events · ${s.compensation.enabled ? "Comp ON" : "Comp OFF"}</small></button>${s.id === sampleId ? nodes("root", 0) : ""}</div>`;
     })
     .join("");
 }
@@ -1146,7 +1191,13 @@ function plotCard(c: WorksheetPlot) {
           })),
           c.sampleId,
         )}</select>`;
-  return `<section class="plot-card ${activeCard === c.id ? "active" : ""} ${focusedCard === c.id ? "focused" : ""} ${selectedCards.has(c.id) ? "selected-card" : ""}" data-card="${c.id}" style="left:${c.left}px;top:${c.top}px;width:${c.width}px;height:${c.height}px"><div class="plot-head" data-move="${c.id}"><label class="plot-select" title="一括操作の対象"><input type="checkbox" data-select-card="${c.id}" ${selectedCards.has(c.id) ? "checked" : ""} aria-label="プロットを一括操作の対象にする"></label><span class="grip">⠿</span>${binding}<button data-swap="${c.id}" title="X / Y 軸を入れ替え" aria-label="X / Y 軸を入れ替え" ${oneDimensional(c) ? "disabled" : ""}>⇄</button><button data-focus="${c.id}" title="${focusedCard === c.id ? "ワークシートに戻る (Esc)" : "拡大して編集"}" aria-label="${focusedCard === c.id ? "ワークシートに戻る" : "拡大して編集"}">${focusedCard === c.id ? "↙" : "⛶"}</button><button data-duplicate="${c.id}" title="プロットを複製">⧉</button><button data-plot-options="${c.id}" title="プロット表示設定" aria-label="プロット表示設定">⚙</button><button data-remove="${c.id}" title="プロットを削除">×</button></div><div class="plot-pop"><button data-parent="${c.id}" aria-label="親集団に戻る" title="親集団に戻る" ${c.population.length ? "" : "disabled"}>↑</button><select data-population="${c.id}" aria-label="表示する集団">${populationOptions(c)}</select><button type="button" data-gate-display="${c.id}" title="軸が一致するゲートの表示・非表示を選択" aria-label="表示するゲートを選択">◇</button><select data-mode="${c.id}" title="グラフ形式">${selectOptions(plotModes, c.mode)}</select>${c.mode === "histogram" && worksheetMode() === "normal" ? `<button type="button" data-histogram-comparison="${c.id}" aria-label="ヒストグラムの比較設定" title="重ね合わせ・Control・曲線の色を設定">比較</button>` : ""}</div><div class="plot-stage ${c.showXAxis === false ? "hide-x-axis" : ""} ${c.showXTitle === false ? "hide-x-title" : ""} ${c.showYTitle === false ? "hide-y-title" : ""}" data-stage="${c.id}"><canvas></canvas><svg xmlns="http://www.w3.org/2000/svg"></svg><div class="plot-error"></div>${axisLabels(c, channels)}</div><div class="resize-grip" data-resize="${c.id}" title="サイズを変更">◢</div></section>`;
+  const dotMode = c.mode === "scatter" || c.mode === "pseudocolor";
+  const indicators = `<div class="plot-indicators">
+    ${activePlotZoom(c) ? '<button data-reset-zoom title="元の範囲に戻す">拡大中 ×</button>' : ""}
+    ${dotMode ? `<button data-dot-count title="表示点数 / 分画イベント数。クリックで表示設定"><span>${c.dotPercent ?? 100}%</span><small></small></button>` : ""}
+    <span title="解析に使用するCompensation">Comp ${cardSample(c)?.compensation.enabled ? "ON" : "OFF"}</span>
+  </div>`;
+  return `<section class="plot-card ${activeCard === c.id ? "active" : ""} ${focusedCard === c.id ? "focused" : ""} ${selectedCards.has(c.id) ? "selected-card" : ""}" data-card="${c.id}" style="left:${c.left}px;top:${c.top}px;width:${c.width}px;height:${c.height}px"><div class="plot-head" data-move="${c.id}"><label class="plot-select" title="一括操作の対象"><input type="checkbox" data-select-card="${c.id}" ${selectedCards.has(c.id) ? "checked" : ""} aria-label="プロットを一括操作の対象にする"></label><span class="grip">⠿</span>${indicators}${binding}<button data-swap="${c.id}" title="X / Y 軸を入れ替え" aria-label="X / Y 軸を入れ替え" ${oneDimensional(c) ? "disabled" : ""}>⇄</button><button data-focus="${c.id}" title="${focusedCard === c.id ? "ワークシートに戻る (Esc)" : "拡大して編集"}" aria-label="${focusedCard === c.id ? "ワークシートに戻る" : "拡大して編集"}">${focusedCard === c.id ? "↙" : "⛶"}</button><button data-duplicate="${c.id}" title="プロットを複製">⧉</button><button data-plot-options="${c.id}" title="プロット表示設定" aria-label="プロット表示設定">⚙</button><button data-remove="${c.id}" title="プロットを削除">×</button></div><div class="plot-pop"><button data-parent="${c.id}" aria-label="親集団に戻る" title="親集団に戻る" ${c.population.length ? "" : "disabled"}>↑</button><select data-population="${c.id}" aria-label="表示する集団">${populationOptions(c)}</select><button type="button" data-gate-display="${c.id}" title="軸が一致するゲートの表示・非表示を選択" aria-label="表示するゲートを選択">◇</button><select data-mode="${c.id}" title="グラフ形式">${selectOptions(plotModes, c.mode)}</select>${c.mode === "histogram" && worksheetMode() === "normal" ? `<button type="button" data-histogram-comparison="${c.id}" aria-label="ヒストグラムの比較設定" title="重ね合わせ・Control・曲線の色を設定">比較</button>` : ""}</div><div class="plot-stage ${c.showXAxis === false ? "hide-x-axis" : ""} ${c.showXTitle === false ? "hide-x-title" : ""} ${c.showYTitle === false ? "hide-y-title" : ""}" data-stage="${c.id}"><canvas></canvas><svg xmlns="http://www.w3.org/2000/svg"></svg><div class="plot-error"></div>${axisLabels(c, channels)}</div><div class="resize-grip" data-resize="${c.id}" title="サイズを変更">◢</div></section>`;
 }
 function inspector() {
   const c = card();
@@ -1156,7 +1207,7 @@ function inspector() {
       ? `<div class="axis-summary"><p class="hint">軸名をクリックしてチャンネルを選択。右クリック、または T でスケールを調整。</p>${(["x", "y"] as const).map((k) => `<button data-inspect-axis="${k}" ${k === "y" && oneDimensional(c) ? "disabled" : ""}><strong>${k.toUpperCase()} · ${k === "y" && oneDimensional(c) ? "Count" : esc(c[k].channel)}</strong><small>${k === "y" && oneDimensional(c) ? "イベント数" : `${scaleLabel(c[k].scale)} · ${c[k].min === undefined ? "Auto range" : `${c[k].min} ～ ${c[k].max}`}`}</small><span>詳細…</span></button>`).join("")}</div>`
       : '<p class="hint">プロットを選択して軸を調整します。</p>'
   }
- ${g ? `<h2>Gate editor</h2><label>集団名<input id="gate-name" value="${esc(g.name)}"></label><label>適用範囲<select id="gate-scope"><option value="sample" ${gateScope(g) === "sample" ? "selected" : ""}>個別適用（${esc(g.sampleId)}）</option><option value="global" ${gateScope(g) === "global" ? "selected" : ""}>全体適用（全サンプル）</option></select></label><div class="hint">線をドラッグして移動。白い点をドラッグして形を変更。四分割の中心は4集団まとめて移動します。</div><button id="gate-parent">親集団で編集</button><button id="gate-child">子集団のプロットを開く</button><button id="delete-gate" class="danger">ゲートと子集団を削除</button>` : ""}
+ ${g ? `<h2>Gate editor</h2><label>集団名<input id="gate-name" value="${esc(g.name)}"></label><label>適用範囲<select id="gate-scope"><option value="sample" ${gateScope(g) === "sample" ? "selected" : ""}>個別適用（${esc(g.sampleId)}）</option><option value="global" ${gateScope(g) === "global" ? "selected" : ""}>全体適用（全サンプル）</option></select></label>${g.type === "boolean" ? '<button id="edit-boolean">ブーリアン条件を編集…</button>' : '<div class="hint">線をドラッグして移動。白い点をドラッグして形を変更。四分割の中心は4集団まとめて移動します。</div><button id="gate-parent">親集団で編集</button>'}<button id="gate-child">子集団のプロットを開く</button><button id="delete-gate" class="danger">ゲートと子集団を削除</button>` : ""}
   <p class="hint">Compensationはワークシート上の「Compensation調整」ウィジェットで、プロットを見ながら編集・適用できます。</p>
   <details><summary>実験ノート / import情報</summary><textarea id="notes">${esc(project.notes)}</textarea><p class="hint">${esc(project.importWarnings.join("\n"))}</p></details>`;
 }
@@ -1198,6 +1249,9 @@ function combineSelectedHistograms() {
 
 function render() {
   normalizeWorksheetPlots();
+  const cardIds = new Set(sheet().plots.map(p => p.id));
+  for (const id of selectedCards) if (!cardIds.has(id)) selectedCards.delete(id);
+  if (selectedCards.size || selectedWidgets.size) selectedGates.clear();
   const currentGateIds = new Set(project.gates.map((gate) => gate.id));
   for (const id of selectedGates) if (!currentGateIds.has(id)) selectedGates.delete(id);
   if (gateSelectionAnchor && !currentGateIds.has(gateSelectionAnchor.id)) gateSelectionAnchor = null;
@@ -1226,7 +1280,7 @@ function render() {
   const worksheetItemCount = sheet().plots.length + widgets.length;
   const gridColumns = Math.min(8, Math.max(1, Math.ceil(Math.sqrt(Math.max(1, worksheetItemCount)))));
   const gridRows = Math.min(20, Math.max(1, Math.ceil(Math.max(1, worksheetItemCount) / gridColumns)));
-  app.innerHTML = `<header><strong>FlowDaJo <span>WORKSPACE</span></strong><input id="experiment" value="${esc(project.name)}" aria-label="Experiment name"><span class="spacer"></span><span>R / flowCore · 0.4.7</span></header>${workspaceToolbar(atStart, recent.length > 0, history.length > 0, future.length > 0)}<div class="shell" style="--sample-sidebar-width:${sampleSidebarWidth}px"><aside class="browser" aria-label="サンプル欄"><div class="sample-browser-heading"><h2>サンプルと分画 <span>${project.samples.length}</span></h2><button id="toggle-left-sidebar" type="button" aria-controls="sample-browser-content"><span aria-hidden="true" class="sidebar-chevron"></span><span aria-hidden="true" class="sidebar-rail-label">サンプル</span></button></div><div id="sample-browser-content"><div id="tree">${tree()}</div><div class="hint tree-help">集団をダブルクリック、またはワークシートへドラッグしてプロットを追加。Globalは1サンプル、Normalは複数サンプルを比較します。</div><button id="show-population">選択集団をプロットに追加</button></div></aside><div id="sample-sidebar-resize" class="sample-sidebar-resize" role="separator" aria-label="サンプル情報バーの幅を調整" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="700" aria-valuenow="${sampleSidebarWidth}" tabindex="0" title="ドラッグまたは左右矢印キーでサンプル欄の幅を調整"></div><main><div class="sheet-tabs">${project.worksheets!.map((s) => `<button data-sheet="${s.id}" class="${s.id === sheet().id ? "active" : ""}">${esc(s.name)} <small>${s.mode === "normal" ? "Normal" : "Global"} · ${s.plots.length}</small></button>`).join("")}<button id="new-sheet" title="ワークシートを追加">＋</button><button id="clone-sheet" title="ワークシートを複製">⧉</button></div><div class="workspace-heading"><input id="sheet-name" value="${esc(sheet().name)}" aria-label="Worksheet name"><div class="sheet-mode" aria-label="ワークシートモード"><span>Mode:</span><button type="button" data-sheet-mode="global" class="${worksheetMode() === "global" ? "active" : ""}" title="選択サンプルを全プロットへ一括適用">Global</button><button type="button" data-sheet-mode="normal" class="${worksheetMode() === "normal" ? "active" : ""}" title="サンプルごとに固定したプロットを比較">Normal</button></div><button id="add-plot" class="primary">＋ Plot</button><button id="add-print-page" title="A4の印刷範囲を追加">＋ A4ページ</button><details class="widget-add-menu"><summary title="ワークシートウィジェットを追加">＋ ウィジェット</summary><div><button id="statistics-widget-settings" type="button">Population statistics</button><button id="compensation-widget-add" type="button">Compensation調整</button></div></details><details class="worksheet-actions-menu"><summary>解析操作 ▾</summary><div><button id="standard-expansion" type="button" title="FSC/SSCの定型展開を追加">FSC / SSC 定型展開</button><button id="compensation-expansion" type="button" title="FSC-Aを横軸、選択蛍光を縦軸にしたコンペ調整用プロットを作成">Comp定型解析</button><button id="batch-plots-sheet" type="button" title="選択したプロット・ウィジェットを他サンプルへ展開" ${worksheetMode() === "normal" ? "" : "disabled"}>Normal 選択項目を展開</button></div></details><div class="grid-arrange-control"><button id="arrange" title="各プロットを最も近いグリッドに揃える">グリッド整列</button><details class="grid-arrange-menu"><summary aria-label="グリッド配置の行数と列数を選択" title="行数と列数を指定">▾</summary><form id="grid-arrange-form"><strong>配置グリッド</strong><div class="grid-fields"><label>行<input name="rows" type="number" min="1" max="20" value="${gridRows}"></label><label>列<input name="columns" type="number" min="1" max="20" value="${gridColumns}"></label></div><label>対象<select name="scope"><option value="all">ワークシート全体</option><option value="selected">選択した項目</option></select></label><button class="primary" type="submit">この行 × 列で配置</button></form></details></div><span class="zoom-controls"><button id="zoom-out">−</button><output id="zoom-value">100%</output><button id="zoom-in">＋</button><button id="zoom-reset">1:1</button></span><span id="selection-info" class="selection-info">選択: ${selectedCards.size + selectedWidgets.size}</span><span class="spacer"></span><div class="gate-tools">${[
+  app.innerHTML = `<header><strong>FlowDaJo <span>WORKSPACE</span></strong><input id="experiment" value="${esc(project.name)}" aria-label="Experiment name"><span class="spacer"></span><span>R / flowCore · 0.5.0</span></header>${workspaceToolbar(atStart, recent.length > 0, history.length > 0, future.length > 0)}<div class="shell" style="--sample-sidebar-width:${sampleSidebarWidth}px"><aside class="browser" aria-label="サンプル欄"><div class="sample-browser-heading"><h2>サンプルと分画 <span>${project.samples.length}</span></h2><button id="toggle-left-sidebar" type="button" aria-controls="sample-browser-content"><span aria-hidden="true" class="sidebar-chevron"></span><span aria-hidden="true" class="sidebar-rail-label">サンプル</span></button></div><div id="sample-browser-content"><div id="tree">${tree()}</div><div class="hint tree-help">集団をダブルクリック、またはワークシートへドラッグしてプロットを追加。Globalは1サンプル、Normalは複数サンプルを比較します。</div><button id="show-population">選択集団をプロットに追加</button></div></aside><div id="sample-sidebar-resize" class="sample-sidebar-resize" role="separator" aria-label="サンプル情報バーの幅を調整" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="700" aria-valuenow="${sampleSidebarWidth}" tabindex="0" title="ドラッグまたは左右矢印キーでサンプル欄の幅を調整"></div><main><div class="sheet-tabs">${project.worksheets!.map((s) => `<button data-sheet="${s.id}" class="${s.id === sheet().id ? "active" : ""}">${esc(s.name)} <small>${s.mode === "normal" ? "Normal" : "Global"} · ${s.plots.length}</small></button>`).join("")}<button id="new-sheet" title="ワークシートを追加">＋</button><button id="clone-sheet" title="ワークシートを複製">⧉</button></div><div class="workspace-heading"><input id="sheet-name" value="${esc(sheet().name)}" aria-label="Worksheet name"><div class="sheet-mode" aria-label="ワークシートモード"><span>Mode:</span><button type="button" data-sheet-mode="global" class="${worksheetMode() === "global" ? "active" : ""}" title="選択サンプルを全プロットへ一括適用">Global</button><button type="button" data-sheet-mode="normal" class="${worksheetMode() === "normal" ? "active" : ""}" title="サンプルごとに固定したプロットを比較">Normal</button></div><button id="add-plot" class="primary">＋ Plot</button><button id="add-print-page" title="A4の印刷範囲を追加">＋ A4ページ</button><details class="widget-add-menu"><summary title="ワークシートウィジェットを追加">＋ ウィジェット</summary><div><button id="statistics-widget-settings" type="button">Population statistics</button><button id="compensation-widget-add" type="button">Compensation調整</button></div></details><details class="worksheet-actions-menu"><summary>解析操作 ▾</summary><div><button id="standard-expansion" type="button" title="FSC/SSCの定型展開を追加">FSC / SSC 定型展開</button><button id="compensation-expansion" type="button" title="FSC-Aを横軸、選択蛍光を縦軸にしたコンペ調整用プロットを作成">Comp定型解析</button><button id="batch-plots-sheet" type="button" title="選択したプロット・ウィジェットを他サンプルへ展開" ${worksheetMode() === "normal" ? "" : "disabled"}>Normal 選択項目を展開</button></div></details><div class="grid-arrange-control"><button id="arrange" title="各プロットを最も近いグリッドに揃える">グリッド整列</button><details class="grid-arrange-menu"><summary aria-label="グリッド配置の行数と列数を選択" title="行数と列数を指定">▾</summary><form id="grid-arrange-form"><strong>配置グリッド</strong><div class="grid-fields"><label>行<input name="rows" type="number" min="1" max="20" value="${gridRows}"></label><label>列<input name="columns" type="number" min="1" max="20" value="${gridColumns}"></label></div><label>対象<select name="scope"><option value="all">ワークシート全体</option><option value="selected">選択した項目</option></select></label><button class="primary" type="submit">この行 × 列で配置</button></form></details></div><span class="zoom-controls"><button id="zoom-out">−</button><output id="zoom-value">100%</output><button id="zoom-in">＋</button><button id="zoom-reset">1:1</button></span><span id="selection-info" class="selection-info">選択: ${selectedCards.size + selectedWidgets.size}</span><span class="spacer"></span><div class="gate-tools">${[
     ["select", "選択 / 編集"],
     ["rectangle", "矩形"],
     ["polygon", "多角形"],
@@ -1241,7 +1295,7 @@ function render() {
     )
     .join(
       "",
-    )}</div><div class="gate-scope" aria-label="分画の適用範囲"><span>新規分画:</span><button type="button" data-gate-scope="sample" class="${gateScopeMode === "sample" ? "active" : ""}" title="選択中のサンプルだけに適用">個別適用</button><button type="button" data-gate-scope="global" class="${gateScopeMode === "global" ? "active" : ""}" title="全サンプルに適用">全体適用</button></div><div class="gate-filter" aria-label="分画表示"><span>分画:</span><button type="button" data-gate-filter="all" class="${gateFilter === "all" ? "active" : ""}">すべて</button><button type="button" data-gate-filter="global" class="${gateFilter === "global" ? "active" : ""}">Global</button><button type="button" data-gate-filter="sample" class="${gateFilter === "sample" ? "active" : ""}">個別</button></div></div><div class="viewport"><div class="board" style="width:${boardWidth}px;height:${boardHeight}px">${printPages.map(printPageMarkup).join("")}${sheet().plots.map(plotCard).join("")}${statisticsWidgets.map(statisticsWidget).join("")}${compensationWidgets.map(compensationWidget).join("")}${!sheet().plots.length && !widgets.length ? '<div class="empty"><h1>' + (worksheetMode() === "normal" ? "Normal sheet" : "Global worksheet") + '</h1><p>' + (worksheetMode() === "normal" ? "複数サンプルの分画プロットを並べて比較できます。" : "選択中の1サンプルを共通軸で解析します。") + '<br>左の集団をドラッグ、または「＋ Plot」で始めます。</p></div>' : ""}</div></div></main></div><footer></footer>`;
+    )}<button type="button" id="boolean-gate" title="分画を組み合わせる（AND・OR・NOT）">ブーリアン</button></div><div class="gate-scope" aria-label="分画の適用範囲"><span>新規分画:</span><button type="button" data-gate-scope="sample" class="${gateScopeMode === "sample" ? "active" : ""}" title="選択中のサンプルだけに適用">個別適用</button><button type="button" data-gate-scope="global" class="${gateScopeMode === "global" ? "active" : ""}" title="全サンプルに適用">全体適用</button></div><div class="gate-filter" aria-label="分画表示"><span>分画:</span><button type="button" data-gate-filter="all" class="${gateFilter === "all" ? "active" : ""}">すべて</button><button type="button" data-gate-filter="global" class="${gateFilter === "global" ? "active" : ""}">Global</button><button type="button" data-gate-filter="sample" class="${gateFilter === "sample" ? "active" : ""}">個別</button></div></div><div class="viewport"><div class="board" style="width:${boardWidth}px;height:${boardHeight}px">${printPages.map(printPageMarkup).join("")}${sheet().plots.map(plotCard).join("")}${statisticsWidgets.map(statisticsWidget).join("")}${compensationWidgets.map(compensationWidget).join("")}${!sheet().plots.length && !widgets.length ? '<div class="empty"><h1>' + (worksheetMode() === "normal" ? "Normal sheet" : "Global worksheet") + '</h1><p>' + (worksheetMode() === "normal" ? "複数サンプルの分画プロットを並べて比較できます。" : "選択中の1サンプルを共通軸で解析します。") + '<br>左の集団をドラッグ、または「＋ Plot」で始めます。</p></div>' : ""}</div></div></main></div><footer></footer>`;
   app.classList.toggle("plot-zoom-tool", tool === "zoom-region");
   document.getElementById("add-print-page")!.insertAdjacentHTML("beforebegin", `<button id="toggle-print-layout" type="button" class="${printLayoutMode ? "active" : ""}" aria-pressed="${printLayoutMode}">${printLayoutMode ? "印刷枠を編集中" : "印刷枠を編集"}</button>`);
   document.getElementById("zoom-reset")!.insertAdjacentHTML("afterend", '<button id="zoom-fit" type="button" title="ワークシートの全項目を表示">全体</button><button id="zoom-selection" type="button" title="選択した項目を画面に表示">選択</button>');
@@ -1299,6 +1353,32 @@ function render() {
     "beforebegin",
     '<button id="select-all-plots" class="workspace-batch-control" type="button" title="ワークシートのプロットとウィジェットを全選択">全項目選択</button><button id="batch-size" class="workspace-batch-control" type="button" title="選択プロットの幅と高さを統一">サイズ統一</button><details id="align-items-menu" class="align-items-menu"><summary aria-disabled="true" title="位置を揃えるには2個以上を選択してください">位置揃え ▾</summary><div role="group" aria-label="選択項目の位置揃え"><button type="button" data-align-items="left" disabled>左揃え</button><button type="button" data-align-items="center-x" disabled>横中央</button><button type="button" data-align-items="right" disabled>右揃え</button><button type="button" data-align-items="top" disabled>上揃え</button><button type="button" data-align-items="center-y" disabled>縦中央</button><button type="button" data-align-items="bottom" disabled>下揃え</button></div></details>',
   );
+  const heading = document.querySelector<HTMLElement>(".workspace-heading")!;
+  document.querySelector("#population-search")!.after(heading.querySelector(".gate-filter")!);
+  document.querySelector(".sheet-tabs")!.append(heading.querySelector(".sheet-mode")!);
+  document.querySelector(".sheet-tabs")!.append(heading.querySelector(".zoom-controls")!);
+  const sheetName = document.getElementById("sheet-name")!;
+  document.querySelector(".sheet-tabs")!.append(sheetName);
+  document.querySelector(".sheet-tabs .active[data-sheet]")?.addEventListener("dblclick", () => {
+    sheetName.focus(); (sheetName as HTMLInputElement).select();
+  });
+  document.getElementById("selection-info")!.insertAdjacentHTML("afterend",
+    `<button id="compare-selection" class="primary">${worksheetMode()==="normal" ? "他サンプルへ展開…" : "Normalに追加…"}</button>`);
+  on("compare-selection", comparisonAction().run);
+  const check = printChecks(sheet(), true, draftCount());
+  const pageButton = document.getElementById("toggle-print-layout")!;
+  if (check.issues.length) {
+    pageButton.classList.add("attention");
+    pageButton.title = check.warnings;
+    pageButton.insertAdjacentHTML("afterend", `<button id="find-clipped" class="attention" title="${esc(check.warnings)}">枠外 ${check.issues.length}件</button>`);
+    on("find-clipped", () => {
+      clearSelections();
+      check.issues.forEach(item => (isPlotItem(item) ? selectedCards : selectedWidgets).add(item.id));
+      syncWorksheetSelection();
+      document.getElementById("zoom-selection")!.click();
+      message(check.warnings);
+    });
+  }
   updatePlotSelectionControls();
   const board = document.querySelector<HTMLElement>(".board")!;
   board.classList.toggle("print-layout-mode", printLayoutMode);
@@ -1362,7 +1442,7 @@ function paint() {
       result &&
       result.sampleId === cardSample(c)?.id &&
       result.mode === c.mode &&
-      zoomMatches(c, result) &&
+      zoomMatches(c, result) && !!c.allDots === !!result.allDots &&
       Math.abs((c.dotPercent ?? 100) - (result.dotPercent ?? 100)) <= 1e-10 &&
       result.gateId === resolveGate(project, c.population, result.sampleId) &&
       (["x", "y"] as const).every(
@@ -1377,6 +1457,12 @@ function paint() {
     error.textContent = err ?? (!d ? "計算待ち…" : "");
     error.hidden = !!d && !err;
     stage.classList.toggle("invalid", !!err || !d);
+    const counter = stage.parentElement?.querySelector<HTMLElement>("[data-dot-count]");
+    if (counter) {
+      const count = d ? `${fmt(d.shown)} / ${fmt(d.total)}` : "計算中…";
+      counter.querySelector("small")!.textContent = " · " + count;
+      counter.title = `${c.allDots ? "全イベント" : "通常表示（最大12,000点）"}の${c.dotPercent ?? 100}% · 表示点数 / 分画イベント数 ${count}。クリックで表示設定`;
+    }
     if (d && !err) {
       draw(stage, d, displayedPlotStyle(c, d));
       overlay(
@@ -1395,7 +1481,12 @@ function paint() {
         selected: () => selectedGate,
         tool: () => tool,
         select: (id) => {
+          gatePointer = true;
+          clearSelections();
+          syncWorksheetSelection();
+          selectedGates.add(id);
           selectedGate = id;
+          syncGateSelection();
           refreshInspector();
         },
         gesture: (active) => {
@@ -1473,10 +1564,22 @@ function syncCompensationPlotFocus() {
       ((plot.x.channel === x && plot.y.channel === y) || (plot.x.channel === y && plot.y.channel === x)));
   });
 }
+function nextReview() {
+  const start = project.samples.findIndex(s => s.id === sampleId);
+  const candidates = [...project.samples.slice(start+1), ...project.samples.slice(0,start)];
+  const next = candidates.find(s => s.review !== "done" && s.name.toLocaleLowerCase().includes(sampleSearch.toLocaleLowerCase()));
+  if (!next) return message("ほかに未完了のサンプルはありません。");
+  chooseSample(next.id);
+  document.querySelector(".sample.selected")?.scrollIntoView({block:"nearest"});
+}
 function chooseSample(id: string, preserveGateSelection = false) {
   if (!preserveGateSelection) {
     selectedGates.clear();
     gateSelectionAnchor = null;
+  }
+  if (id !== sampleId) for (const ws of project.worksheets ?? []) {
+    if (ws.mode !== "normal") for (const widget of ws.widgets ?? [])
+      if (widget.type === "compensation") resetTargets(widget);
   }
   sampleId = id;
   rememberView();
@@ -1563,13 +1666,14 @@ async function setSheetMode(mode: WorksheetMode) {
   }
   remember();
   sheet().mode = mode;
+  for (const widget of sheet().widgets ?? []) if (widget.type === "compensation") resetTargets(widget);
   if (mode === "normal") {
     for (const widget of sheet().widgets ?? []) {
       if (isStatisticsWidget(widget)) widget.sampleId = sampleId;
     }
   }
   normalizeWorksheetPlots();
-  selectedCards.clear();
+  clearSelections();
   changed();
   message(
     mode === "global"
@@ -1663,7 +1767,7 @@ async function addCompensationAnalysis() {
   );
 }
 function bulkPlotGateCandidates(sampleId: string) {
-  const applicable = project.gates.filter((gate) => gateAppliesToSample(gate, sampleId));
+  const applicable = project.gates.filter((gate) => gate.type !== "boolean" && gateAppliesToSample(gate, sampleId));
   const result: { key: string; ids: string[]; label: string; color: string }[] = [];
   const seenQuadrants = new Set<string>();
   for (const gate of applicable) {
@@ -1681,7 +1785,7 @@ function bulkPlotGateCandidates(sampleId: string) {
   return result;
 }
 function gateMatchesPlotAxes(gate: Gate, plot: WorksheetPlot) {
-  return gate.x.channel === plot.x.channel &&
+  return gate.type !== "boolean" && gate.x.channel === plot.x.channel &&
     (oneDimensional(plot)
       ? gate.type === "range"
       : gate.type !== "range" && gate.y.channel === plot.y.channel);
@@ -1924,6 +2028,7 @@ function commitGate(
     paint();
     return;
   }
+  clearSelections();
   remember();
   const geometry = { ...existing, ...shape } as Gate;
   const xCoordinates = geometry.type === "polygon" ? geometry.vertices?.map((v) => v[0]) : geometry.type === "range" ? geometry.bounds?.slice(0, 2) : geometry.bounds?.slice(0, 2);
@@ -2053,7 +2158,7 @@ function drillInto(c: WorksheetPlot, g: Gate) {
   child.population = pathFor(project, g.id, g.sampleId);
   sheet().plots.push(child);
   project.selectedGate = g.id;
-  selectedGate = "";
+  clearSelections();
   activeCard = child.id;
   tool = "select";
   changed();
@@ -2075,7 +2180,20 @@ function plotOptions(c: WorksheetPlot) {
     remember();
     for (const target of targets) Object.assign(target, structuredClone(value));
     changed();
-  }, targets);
+  }, targets, async (plot, stage, valid) => {
+    const response = await rpc<WorksheetResult>("worksheet", {
+      project: analysisProject(), sampleId, plots: [plot], widgets: [],
+    });
+    if (!valid()) return;
+    const d = response.plots[plot.id];
+    if (!d) throw Error(response.errors[plot.id] || "プレビューを作成できません");
+    stage.innerHTML = `<canvas></canvas><svg></svg>${axisLabels(plot, cardSample(plot)?.channels ?? [])}`;
+    stage.classList.toggle("hide-x-axis", plot.showXAxis === false);
+    stage.classList.toggle("hide-x-title", plot.showXTitle === false);
+    stage.classList.toggle("hide-y-title", plot.showYTitle === false);
+    draw(stage, d, displayedPlotStyle(plot,d));
+    overlay(stage, d, project.gates, "", undefined, [], response.stats[d.sampleId], plot);
+  });
 }
 function duplicatePlot(source: WorksheetPlot) {
   remember();
@@ -2097,19 +2215,21 @@ function duplicatePlot(source: WorksheetPlot) {
   if (focusedCard) focusedCard = c.id;
   changed();
 }
-function removePlot(c: WorksheetPlot) {
-  const currentPlots = sheet().plots;
-  if (!currentPlots.some((plot) => plot.id === c.id)) return;
-  const selected = currentPlots.filter((plot) => selectedCards.has(plot.id));
-  const removed = selectedCards.has(c.id) && selected.length > 1 ? selected : [c];
-  const removedIds = new Set(removed.map((plot) => plot.id));
+function deleteCards(items: (WorksheetPlot | WorksheetWidget)[]) {
+  if (!items.length) return;
+  const ids = new Set(items.map(i => i.id));
+  const ws = sheet();
   remember();
-  for (const id of removedIds) selectedCards.delete(id);
-  sheet().plots = currentPlots.filter((plot) => !removedIds.has(plot.id));
-  if (removedIds.has(activeCard)) activeCard = sheet().plots[0]?.id ?? "";
-  if (removedIds.has(focusedCard)) focusedCard = "";
-  changed();
-  if (removed.length > 1) message(`選択した${removed.length}個のプロットを削除しました。`);
+  ws.plots = ws.plots.filter(plot => !ids.has(plot.id));
+  ws.widgets = ws.widgets?.filter(widget => !ids.has(widget.id));
+  if (ids.has(activeCard)) activeCard = ws.plots[0]?.id ?? "";
+  if (ids.has(focusedCard)) focusedCard = "";
+  clearSelections();
+  changed(items.some(isPlotItem));
+  message(`${ids.size}項目を削除しました。Ctrl+Zで復元できます。`);
+}
+function removePlot(c: WorksheetPlot) {
+  deleteCards(selectedCards.has(c.id) ? selectedWorksheetItems() : [c]);
 }
 function gateIsDescendant(gate: Gate, ancestorId: string) {
   let parentId = gate.parent;
@@ -2123,6 +2243,38 @@ function gateIsDescendant(gate: Gate, ancestorId: string) {
   }
   return false;
 }
+function openBoolean(targetId: string, clicked?: Gate, edit?: Gate) {
+  const target = sample(targetId);
+  if (!target) return message("先にサンプルを読み込んでください。", true);
+  const selected = clicked && !selectedGates.has(clicked.id) ? new Set([clicked.id]) : selectedGates;
+  booleanDialog({
+    sample:target, project, selected, scope:gateScopeMode, edit,
+    async preview(candidate) {
+      const input = analysisProject();
+      input.samples = input.samples.filter(s => s.id === target.id);
+      input.gates = input.gates.filter(g => g.id !== candidate.id && gateAppliesToSample(g,target.id));
+      input.gates.push(candidate);
+      const result = await rpc<WorksheetResult>("worksheet", {project:input, sampleId:target.id, plots:[]});
+      const stat = result.stats[target.id]?.find(row => row.id === candidate.id);
+      if (!stat) throw Error(Object.values(result.errors).join(" ") || "分画の集計に失敗しました。");
+      return stat;
+    },
+    commit(candidate) {
+      clearSelections();
+      remember();
+      if (edit) {
+        if (edit.name !== candidate.name) renameGate(edit,candidate.name,false);
+        Object.assign(edit,candidate);
+      } else project.gates.push(candidate);
+      selectedGate = project.selectedGate = candidate.id;
+      selectedGates.add(candidate.id);
+      gateSelectionAnchor = {id:candidate.id, sampleId:target.id};
+      changed();
+      message(`ブーリアンゲート「${candidate.name}」を${edit ? "更新" : "作成"}しました。`);
+    }
+  });
+}
+
 function removeGates(gates: Gate[], verb = "削除") {
   const existing = [...new Map(gates
     .map((gate) => project.gates.find((candidate) => candidate.id === gate.id))
@@ -2138,6 +2290,10 @@ function removeGates(gates: Gate[], verb = "削除") {
     return true;
   });
   if (!roots.length) return;
+  const after = { ...project, gates:[...project.gates] };
+  for (const gate of roots) deleteBranch(after, gate);
+  const conflict = booleanConflict(after.gates);
+  if (conflict) { message(conflict,true); return; }
   remember();
   const gateIdsBefore = new Set(project.gates.map((gate) => gate.id));
   const branchRoots = roots.flatMap((gate) => gate.groupId
@@ -2177,7 +2333,7 @@ function removeGates(gates: Gate[], verb = "削除") {
     ? `選択した${roots.length}個のゲート階層を${verb}しました。Ctrl+Zで復元できます。`
     : `「${roots[0].name}」と子分画を${verb}しました。Ctrl+Zで復元できます。`);
 }
-function renameGate(g: Gate, input: string): boolean {
+function renameGate(g: Gate, input: string, standalone = true): boolean {
   const name = input.trim();
   if (
     !name ||
@@ -2196,7 +2352,7 @@ function renameGate(g: Gate, input: string): boolean {
     return false;
   }
   if (name === g.name) return true;
-  remember();
+  if (standalone) remember();
   const oldPaths = new Map(
     project.samples
       .filter((candidate) => gateAppliesToSample(g, candidate.id))
@@ -2234,7 +2390,7 @@ function renameGate(g: Gate, input: string): boolean {
       });
     }
   }
-  changed();
+  if (standalone) changed();
   return true;
 }
 function renameGateDialog(g: Gate) {
@@ -2344,6 +2500,12 @@ function copyGateBranch(gate: Gate, sourceSampleId: string, mode: "copy" | "cut"
     message("ゲートの元サンプルを確認できません。", true);
     return;
   }
+  if (mode === "cut") {
+    const after = { ...project, gates:[...project.gates] };
+    deleteBranch(after,gate);
+    const conflict = booleanConflict(after.gates);
+    if (conflict) { message(conflict,true); return; }
+  }
   gateClipboard = {
     mode,
     rootId: gate.id,
@@ -2445,6 +2607,9 @@ function pasteGateBranch(parentId: string, targetSampleId: string) {
       name: parentWasCopied ? gate.name : uniqueSiblingName(gate.name, parentId),
     } satisfies Gate;
   });
+  for (const g of copied) remapBoolean(g,ids);
+  const problem = booleanConflict([...project.gates,...copied]);
+  if (problem) { message(problem,true); return; }
   remember();
   project.gates.push(...copied);
   const pastedRoot = ids.get(root.id)!;
@@ -2456,6 +2621,59 @@ function pasteGateBranch(parentId: string, targetSampleId: string) {
   if (clipboard.mode === "cut") gateClipboard = undefined;
   changed();
   message(`ゲートを「${parent?.name ?? "All events"}」の下に貼り付けました。${excluded.size ? ` チャンネル不一致の${excluded.size}ゲートと子分画は除外しました。` : ""}`);
+}
+function gateShape(g: Gate): NonNullable<Gate["globalShape"]> {
+  return structuredClone({bounds:g.bounds, vertices:g.vertices, center:g.center, edgeExtent:g.edgeExtent});
+}
+async function compareGate(g: Gate, targetId: string) {
+  if (!g.globalShape) return;
+  const target = sample(targetId);
+  if (!target) return;
+  const reference = {...g, ...g.globalShape, edgeExtent:g.globalShape.edgeExtent, id:uid(), name:"Global " + uid()};
+  const input = analysisProject();
+  input.gates.push(reference);
+  const plot: WorksheetPlot = {
+    ...newPlot(target,0), x:g.x, y:g.y, mode:g.type === "range" ? "histogram" : "scatter",
+    sampleId:targetId, population:pathFor(project,g.parent,targetId), displayGates:[g.id,reference.id],
+    showGatePercentages:false,showGateNames:false,
+  };
+  const dialog = document.createElement("dialog");
+  dialog.className = "axis-dialog gate-compare";
+  dialog.setAttribute("aria-label","個別ゲートの比較");
+  dialog.innerHTML = `<h2>${esc(g.name)} · ${esc(target.name)}</h2>
+    <p>破線は個別化した時点のGlobal、実線は現在の個別ゲートです。同じ親分画と現在のCompensationで比較します。</p>
+    <div class="plot-stage"><canvas></canvas><svg></svg>${axisLabels(plot,target.channels)}</div>
+    <p data-result>計算中…</p><div class="axis-dialog-actions"><button data-revert disabled>個別化前の形に戻す</button><span class="spacer"></span><button data-close>閉じる</button></div>`;
+  document.body.append(dialog);
+  dialog.onclose = () => dialog.remove();
+  dialog.querySelector("button[data-close]")!.addEventListener("click", () => dialog.close());
+  dialog.showModal();
+  const result = dialog.querySelector<HTMLElement>("[data-result]")!;
+  try {
+    const response = await rpc<WorksheetResult>("worksheet",{project:input,sampleId:target.id,plots:[plot]});
+    if (!dialog.open) return;
+    const d = response.plots[plot.id];
+    if (!d) throw Error(response.errors[plot.id] || "比較できません");
+    const stats = response.stats[target.id];
+    const old = stats.find(row => row.id === reference.id)!;
+    const now = stats.find(row => row.id === g.id)!;
+    const delta = now.percentParent == null || old.percentParent == null ? "算出不可" : (now.percentParent-old.percentParent).toFixed(2)+" pt";
+    result.textContent = `Global   ${fmt(old.count)}（${old.percentParent?.toFixed(2) ?? "—"}%）　個別   ${fmt(now.count)}（${now.percentParent?.toFixed(2) ?? "—"}%）　差 ${delta}`;
+    const stage = dialog.querySelector<HTMLElement>(".plot-stage")!;
+    draw(stage,d,plot);
+    overlay(stage,d,[g,{...reference,groupId:undefined,color:"#626a73"}],"",undefined,[],stats,plot);
+    stage.querySelector(".gate-shape:last-of-type")?.setAttribute("stroke-dasharray","5 4");
+    const revert = dialog.querySelector<HTMLButtonElement>("[data-revert]")!;
+    revert.disabled = false;
+    revert.onclick = () => {
+      remember();
+      for (const gate of project.gates) if (gate.globalShape && (gate.id === g.id || (g.groupId && gate.groupId === g.groupId))) {
+        Object.assign(gate, structuredClone(gate.globalShape), {edgeExtent:structuredClone(gate.globalShape.edgeExtent)});
+      }
+      dialog.close();
+      changed();
+    };
+  } catch (error) { result.textContent = String(error); }
 }
 function changeGateScope(
   g: Gate,
@@ -2558,17 +2776,25 @@ function changeGateScope(
         const groupIds = new Map<string, string>([...new Set(sourceBranch.map((candidate) => candidate.groupId).filter((id): id is string => !!id))].map((id): [string, string] => [id, uid()]));
         const gates = sourceBranch.map((candidate) => ({
           ...structuredClone(candidate),
+          globalShape: candidate.type !== "boolean" && candidate.scope === "global" ? gateShape(candidate) : candidate.globalShape,
           id: gateIds.get(candidate.id)!,
           parent: gateIds.get(candidate.parent) ?? candidate.parent,
           groupId: candidate.groupId ? groupIds.get(candidate.groupId) : undefined,
           sampleId: destination.id,
           scope: "sample" as const,
         }));
+        for (const gate of gates) remapBoolean(gate,gateIds);
         return { destination, gateIds, gates };
       })
     : [];
+  const proposed = project.gates.filter(g => !removedOtherIds.has(g.id)).map(g =>
+    ids.has(g.id) ? {...g,scope:next,sampleId:target.id} : g);
+  const problem = booleanConflict([...proposed,...clones.flatMap(clone => clone.gates)]);
+  if (problem) { message(problem,true); return; }
   remember();
   for (const candidate of branch) {
+    if (candidate.type !== "boolean" && next === "sample" && gateScope(candidate) === "global") candidate.globalShape = gateShape(candidate);
+    if (next === "global") delete candidate.globalShape;
     candidate.scope = next;
     candidate.sampleId = target.id;
   }
@@ -2642,6 +2868,13 @@ function syncGateSelection() {
   });
 }
 function selectGateRow(row: HTMLElement, event?: MouseEvent) {
+  selectedCards.clear();
+  selectedWidgets.clear();
+  document.querySelectorAll<HTMLInputElement>("[data-select-card],[data-select-widget]").forEach(input => {
+    input.checked = false;
+    input.closest(".selected-card,.selected-widget")?.classList.remove("selected-card","selected-widget");
+  });
+  updatePlotSelectionControls();
   const id = row.dataset.pop ?? "";
   const targetSampleId = row.dataset.sample ?? sampleId;
   if (!id || id === "root") {
@@ -2692,27 +2925,25 @@ function plotDeleteAction(plot: WorksheetPlot): MenuAction {
     ? sheet().plots.filter((candidate) => selectedCards.has(candidate.id))
     : [plot];
   return {
-    label: selected.length > 1 ? `選択した${selected.length}プロットを削除` : "プロットを削除",
+    label: selectedCards.has(plot.id) && selectedWidgets.size ? `選択した${selectedWorksheetItems().length}項目を削除` : selected.length > 1 ? `選択した${selected.length}プロットを削除` : "プロットを削除",
     run: () => removePlot(plot),
     danger: true,
   };
 }
 function removeWidgets(widget: WorksheetWidget) {
-  const ids = selectedWidgets.has(widget.id) ? new Set(selectedWidgets) : new Set([widget.id]);
-  remember();
-  sheet().widgets = (sheet().widgets ?? []).filter((item) => !ids.has(item.id));
-  for (const id of ids) {
-    selectedWidgets.delete(id);
-    for (const key of compensationDrafts.keys()) if (key.startsWith(`${id}\u0000`)) compensationDrafts.delete(key);
-  }
-  changed(false);
+  deleteCards(selectedWidgets.has(widget.id) ? selectedWorksheetItems() : [widget]);
 }
 function widgetDeleteAction(widget: WorksheetWidget): MenuAction {
+  if (selectedWidgets.has(widget.id) && selectedCards.size) return {
+    label: `選択した${selectedWorksheetItems().length}項目を削除`, danger: true, run: () => removeWidgets(widget),
+  };
   const count = selectedWidgets.has(widget.id) ? selectedWidgets.size : 1;
   return { label: count > 1 ? `選択した${count}ウィジェットを削除` : "ウィジェットを削除", danger: true, run: () => removeWidgets(widget) };
 }
 function rootPopulationActions(sampleTargetId: string): MenuAction[] {
   const actions: MenuAction[] = [];
+  if (project.gates.some(g => gateAppliesToSample(g,sampleTargetId)))
+    actions.push({ label:"ブーリアンゲートを作成…",run:() => openBoolean(sampleTargetId) });
   if (gateClipboard) actions.push({
     label: "クリップボードのゲートをAll eventsへ貼り付け",
     disabled: !canPasteGateBranch("root", sampleTargetId),
@@ -2727,6 +2958,7 @@ function rootPopulationActions(sampleTargetId: string): MenuAction[] {
   return actions;
 }
 function preparePlotContextSelection(plot: WorksheetPlot) {
+  clearGateSelection();
   if (!selectedCards.has(plot.id)) {
     selectedCards.clear();
     selectedWidgets.clear();
@@ -2865,6 +3097,10 @@ function gateMenu(g: Gate, x: number, y: number, c?: WorksheetPlot, widget?: Wor
           targetSampleId ?? g.sampleId,
         ),
     },
+    ...(g.type === "boolean" ? [{
+      label:"ブーリアン条件を編集…",run:() => openBoolean(targetSampleId ?? g.sampleId, undefined, g),
+    }] : []),
+    {label:"ブーリアンゲートを作成…",run:() => openBoolean(targetSampleId ?? g.sampleId, g)},
     // A right-click on a visible gate replaces the plot context menu. Keep
     // plot-level controls reachable there, especially displayed-gate settings.
     ...(c ? plotSettingsActions(c) : []),
@@ -2878,6 +3114,9 @@ function gateMenu(g: Gate, x: number, y: number, c?: WorksheetPlot, widget?: Wor
     }] : []),
     ...(c ? [plotDeleteAction(c)] : []),
     { label: "集団名を変更…", run: () => renameGateDialog(g) },
+    ...(g.globalShape && gateScope(g) === "sample" ? [{
+      label:"個別化前のGlobalと比較…", run: () => void compareGate(g, targetSampleId ?? g.sampleId)
+    }] : []),
     gateScope(g) === "global"
       ? {
           label: "個別ゲートに変更…",
@@ -3091,7 +3330,9 @@ function resetWorkspace(next = migrate({ schema: "flowdesk-r/1", name: "Untitled
   jobs.invalidate();
   clearRecovery();
   project = next;
+  reviewBefore = undefined;
   projectPath = null;
+  fileVersion = undefined;
   currentRecent = undefined;
   sampleId = next.samples.find(s => s.id === next.activeSampleId)?.id ?? next.samples[0]?.id ?? "";
   activeCard = "";
@@ -3102,7 +3343,6 @@ function resetWorkspace(next = migrate({ schema: "flowdesk-r/1", name: "Untitled
   selectedGates.clear();
   gateSelectionAnchor = null;
   gateClipboard = undefined;
-  compensationDrafts.clear();
   history = [];
   future = [];
   dirty = false;
@@ -3209,7 +3449,29 @@ function wire() {
   on("home-load", () => void loadProject());
   on("save", () => void saveProject());
   on("save-as", () => void saveProject(true));
+  if (projectPath) {
+    document.querySelector("#save-as")?.insertAdjacentHTML("afterend", '<button id="versions">以前の保存内容を開く…</button>');
+    on("versions", () => void runOperation("バックアップを確認中…", async () => {
+      const history = await rpc<{versions: {path:string; time:number}[]}>("backup_history", {path:projectPath});
+      if (!history.versions.length) { message("この端末のバックアップは上書き保存時に作成されます（最大5世代）。"); return; }
+      const path = await chooseWorkflow("以前の保存内容を開く", history.versions.map(v => ({
+        value:v.path, label:new Date(v.time).toLocaleString("ja-JP"),
+        detail:"上書き前の解析を別のプロジェクトとして開きます。"
+      })));
+      if (!path || !(await mayReplaceProject())) return;
+      const restored = await rpc<Project>("load",{path});
+      resetWorkspace(migrate(restored));
+      activeCard = sheet().plots[0]?.id ?? "";
+      dirty = true;
+      changed();
+      message("以前の保存内容を開きました。別名で保存してください。");
+    }, false));
+  }
   on("pdf", () => void exportPdf(true));
+  const report = document.querySelector<HTMLButtonElement>("#report");
+  if (report) report.hidden = worksheetMode() === "normal";
+  const print = document.getElementById("pdf");
+  if (print) print.textContent = worksheetMode() === "normal" ? "比較シートをPDFに保存…" : "現在のサンプルをPDFに保存…";
   on("report", () => void exportPdf(false));
   on("toggle-left-sidebar", () => {
     leftSidebarVisible = !leftSidebarVisible;
@@ -3224,6 +3486,7 @@ function wire() {
       worksheetMode() === "normal" ? sampleId : "active",
     );
     sheet().widgets ??= [];
+    placeWidget(sheet(), widget);
     sheet().widgets!.push(widget);
     changed(false);
     editStatisticsWidget(widget);
@@ -3247,6 +3510,7 @@ function wire() {
   document.querySelectorAll<HTMLInputElement>("[data-select-widget]").forEach((input) => {
     input.onchange = () => {
       const id = input.dataset.selectWidget!;
+      clearGateSelection();
       if (input.checked) selectedWidgets.add(id);
       else selectedWidgets.delete(id);
       input.closest(".statistics-widget,.compensation-widget")?.classList.toggle("selected-widget", input.checked);
@@ -3271,6 +3535,7 @@ function wire() {
       }
       remember();
       widget.sampleId = select.value;
+      resetTargets(widget);
       const matchingPlot = sheet().plots.find((plot) => cardSample(plot)?.id === select.value);
       if (matchingPlot) activeCard = matchingPlot.id;
       changed(false);
@@ -3303,10 +3568,21 @@ function wire() {
       const widget = sheet().widgets?.find((item): item is CompensationWidget => item.id === input.dataset.compTarget && item.type === "compensation");
       if (!widget) return;
       remember();
+      widget.targetSourceId = compensationWidgetSample(widget)?.id;
       widget.targetSampleIds = [...document.querySelectorAll<HTMLInputElement>(`[data-comp-target="${CSS.escape(widget.id)}"]:checked`)]
         .map((target) => target.dataset.sample)
         .filter((sampleId): sampleId is string => !!sampleId);
       statusBar();
+    };
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-discard-comp]").forEach(button => {
+    button.onclick = () => {
+      const widget = sheet().widgets?.find(w => w.id === button.dataset.discardComp);
+      const source = widget?.type === "compensation" && compensationWidgetSample(widget);
+      if (!source || !source.compensationDraft) return;
+      remember();
+      delete source.compensationDraft;
+      changed(false);
     };
   });
   document.querySelectorAll<HTMLButtonElement>("[data-apply-comp-widget]").forEach((button) => {
@@ -3365,7 +3641,7 @@ function wire() {
     };
     refreshEdited();
     input.oninput = () => {
-      updateCompensationDraftFromDOM(input.dataset.compMatrix ?? input.dataset.compEnabled ?? "");
+      updateCompensationDraftFromDOM(input);
       refreshEdited();
     };
     input.onchange = input.oninput;
@@ -3406,20 +3682,27 @@ function wire() {
   on("show-population", () =>
     addPlot(pathFor(project, project.selectedGate, sampleId)),
   );
-  on("new-sheet", () => {
+  on("new-sheet", async () => {
+    const mode = await chooseWorkflow("ワークシートを追加", [
+      { value: "global", label: "Global · 共通解析", detail: "全サンプルで同じ軸と配置を使い、1サンプルずつ確認します。" },
+      { value: "normal", label: "Normal · サンプル比較", detail: "各プロットにサンプルを固定し、複数のサンプルを並べます。" },
+      { value: "clone", label: "現在のシートを複製" },
+    ]);
+    if (!mode) return;
+    if (mode === "clone") { document.getElementById("clone-sheet")!.click(); return; }
     remember();
     const s = {
       id: uid(),
-      name: `Worksheet ${project.worksheets!.length + 1}`,
+      name: `${mode === "normal" ? "Normal" : "Global"} ${project.worksheets!.length + 1}`,
       plots: [],
       widgets: [newStatisticsWidget([])],
       printPages: [{ id: uid(), left: 0, top: 0, orientation: "landscape" as const }],
-      mode: "global" as WorksheetMode,
+      mode: mode as WorksheetMode,
     };
     project.worksheets!.push(s);
     project.activeWorksheet = s.id;
     activeCard = "";
-    selectedCards.clear();
+    clearSelections();
     changed();
   });
   on("clone-sheet", () => {
@@ -3428,11 +3711,15 @@ function wire() {
     s.id = uid();
     s.name += " copy";
     s.plots.forEach((p) => (p.id = uid()));
-    s.widgets?.forEach((widget) => (widget.id = uid()));
+    s.widgets?.forEach(widget => {
+      widget.id = uid();
+      if (widget.type === "compensation") resetTargets(widget);
+    });
     s.printPages?.forEach((page) => (page.id = uid()));
     project.worksheets!.push(s);
     project.activeWorksheet = s.id;
-    selectedCards.clear();
+    clearSelections();
+    activeCard = s.plots[0]?.id ?? "";
     changed();
   });
   on("arrange", () => {
@@ -3520,8 +3807,7 @@ function wire() {
         project.activeWorksheet = el.dataset.sheet!;
         rememberView();
         activeCard = sheet().plots[0]?.id ?? "";
-        selectedCards.clear();
-        selectedGate = "";
+        clearSelections();
         render();
         analyze();
       });
@@ -3530,11 +3816,17 @@ function wire() {
         const worksheet = project.worksheets!.find((item) => item.id === el.dataset.sheet);
         if (!worksheet) return;
         contextMenu(event.clientX, event.clientY, worksheet.name, [
+          ...(worksheet.id === project.activeWorksheet ? [
+            { label: worksheet.mode === "normal" ? "Global（共通解析）へ変更…" : "Normal（比較）へ変更…",
+              run: () => void setSheetMode(worksheet.mode === "normal" ? "global" : "normal") },
+            { label: "このシートを複製", run: () => document.getElementById("clone-sheet")!.click() },
+          ] : []),
           { label: "このワークシートを削除…", danger: true, run: () => void deleteWorksheet(worksheet.id) },
         ]);
       };
     },
   );
+  on("boolean-gate", () => openBoolean(gateSelectionAnchor?.sampleId ?? (card() ? cardSample(card()!)?.id : sampleId) ?? sampleId));
   document.querySelectorAll<HTMLElement>("[data-tool]").forEach(
     (el) =>
       (el.onclick = () => setPlotTool(el.dataset.tool!)),
@@ -3577,6 +3869,7 @@ function wire() {
     (el) =>
       (el.onchange = () => {
         const id = el.dataset.selectCard!;
+        clearGateSelection();
         if (el.checked) selectedCards.add(id);
         else selectedCards.delete(id);
         document
@@ -3586,6 +3879,17 @@ function wire() {
       }),
   );
   app.onclick = (e) => {
+    if ((e.target as Element).closest("#mark-reviewed")) {
+      const current = sample();
+      if (!current) return;
+      if (current.compensationDraft) return message("未適用のCompensationを適用または破棄してください。", true);
+      if (pending || !data.stats[current.id] || data.errors["sample:" + current.id] || sheet().plots.some(p => cardSample(p)?.id === current.id && data.errors[p.id])) return message("計算結果を確認してから完了にしてください。", true);
+      remember();
+      current.review = current.review === "done" ? "working" : "done";
+      changed(false);
+      return;
+    }
+    if ((e.target as Element).closest("#next-review")) return nextReview();
     const color = (e.target as Element).closest<HTMLElement>("[data-gate-color]");
     if (color) {
       const g = project.gates.find((item) => item.id === color.dataset.gateColor);
@@ -3641,7 +3945,7 @@ function wire() {
   treeElement.addEventListener("keydown", (event) => {
     const keyboard = event as KeyboardEvent;
     const button = (keyboard.target as Element).closest<HTMLButtonElement>("button.sample[data-sample]");
-    if (!button || !["ArrowUp", "ArrowDown"].includes(keyboard.key)) return;
+    if (!button || keyboard.altKey || !["ArrowUp", "ArrowDown"].includes(keyboard.key)) return;
     keyboard.preventDefault();
     const index = project.samples.findIndex((item) => item.id === button.dataset.sample);
     const next = project.samples[index + (keyboard.key === "ArrowDown" ? 1 : -1)];
@@ -3739,6 +4043,9 @@ function wire() {
     } catch {}
   };
   document.querySelectorAll<HTMLElement>("[data-card]").forEach((el) => {
+    const item = sheet().plots.find(p => p.id === el.dataset.card)!;
+    el.querySelector("[data-reset-zoom]")?.addEventListener("click", () => resetPlotZoom(item));
+    el.querySelector("[data-dot-count]")?.addEventListener("click", () => plotOptions(item));
     el.addEventListener("pointerdown", (event) => {
       const id = el.dataset.card!;
       const ev = event as PointerEvent;
@@ -3747,14 +4054,10 @@ function wire() {
       // tears down the canvas before its own pointer handlers can finish.
       if ((!additive || tool !== "select") && activeCard !== id) activate(id);
     });
-    document.querySelectorAll<HTMLInputElement>("[data-select-widget]").forEach((input) => {
-      input.checked = selectedWidgets.has(input.dataset.selectWidget!);
-      input.closest(".statistics-widget,.compensation-widget")?.classList.toggle("selected-widget", input.checked);
-    });
     el.addEventListener("click", (event) => {
       const ev = event as MouseEvent;
       const target = ev.target as Element;
-      if (tool !== "select" ||
+      if ((!ev.shiftKey && !ev.ctrlKey && !ev.metaKey && gatePointer) || tool !== "select" ||
           target.closest("button,input,select,textarea,label,a,[data-axis-label],[data-axis-details]")) return;
       const id = el.dataset.card!;
       const additive = ev.shiftKey || ev.ctrlKey || ev.metaKey;
@@ -3832,7 +4135,7 @@ function wire() {
       e.preventDefault();
       const statisticsContainer = el.closest<HTMLElement>("[data-statistics-widget]");
       const sourceWidget = sheet().widgets?.find((item) => item.id === statisticsContainer?.dataset.statisticsWidget);
-      if (sourceWidget) prepareWidgetContextSelection(sourceWidget);
+      if (sourceWidget && !selectedGates.has(el.dataset.pop ?? "")) prepareWidgetContextSelection(sourceWidget);
       const targetSampleId = el.dataset.sample ?? sampleId;
       const g = project.gates.find(
         (g) =>
@@ -3861,6 +4164,7 @@ function wire() {
     const widget = sheet().widgets?.find((item) => item.id === widgetId);
     if (!widget) return;
     e.preventDefault();
+    clearGateSelection();
     prepareWidgetContextSelection(widget);
     contextMenu(e.clientX, e.clientY, isStatisticsWidget(widget) ? "Population statistics" : "Compensation", [
       widgetDeleteAction(widget),
@@ -3932,17 +4236,7 @@ function wire() {
       (el.onchange = () => {
         const plot = sheet().plots.find((p) => p.id === el.dataset.binding);
         if (!plot) return;
-        if (worksheetMode() === "global" && el.value !== "active") {
-          // Choosing a fixed sample is an explicit transition to Normal.
-          remember();
-          sheet().mode = "normal";
-          normalizeWorksheetPlots();
-          plot.sampleId = el.value;
-          selectedCards.clear();
-          changed();
-          message("このプロットを固定サンプルにしたため、Normal sheetへ切り替えました。");
-          return;
-        }
+        if (worksheetMode() === "global") return;
         remember();
         plot.sampleId =
           worksheetMode() === "normal" ? (el.value === "active" ? sampleId : el.value) : "active";
@@ -4146,11 +4440,13 @@ function ensureCompensationWidget(visibleChannels?: string[], sourceSampleId?: s
   );
   if (visibleChannels !== undefined) widget.visibleChannels = [...visibleChannels];
   sheet().widgets ??= [];
+  placeWidget(sheet(), widget);
   sheet().widgets!.push(widget);
   const viewport = document.querySelector<HTMLElement>(".viewport");
   if (viewport) {
-    viewport.scrollLeft = Math.max(0, widget.left - 30);
-    viewport.scrollTop = Math.max(0, widget.top - 30);
+    const scale = sheet().zoom ?? 1;
+    viewport.scrollLeft = Math.max(0, (widget.left + widget.width + 12) * scale - viewport.clientWidth);
+    viewport.scrollTop = Math.max(0, (widget.top + widget.height + 12) * scale - viewport.clientHeight);
   }
   return widget;
 }
@@ -4167,12 +4463,14 @@ function addCompensationWidget() {
     worksheetMode() === "global" ? "active" : source?.id ?? sampleId,
   );
   const widgets = sheet().widgets ?? (sheet().widgets = []);
+  placeWidget(sheet(), widget);
   widgets.push(widget);
   changed(false);
   const viewport = document.querySelector<HTMLElement>(".viewport");
   if (viewport) {
-    viewport.scrollLeft = Math.max(0, widget.left - 30);
-    viewport.scrollTop = Math.max(0, widget.top - 30);
+    const scale = sheet().zoom ?? 1;
+    viewport.scrollLeft = Math.max(0, (widget.left + widget.width + 12) * scale - viewport.clientWidth);
+    viewport.scrollTop = Math.max(0, (widget.top + widget.height + 12) * scale - viewport.clientHeight);
   }
 }
 function selectedCompensationTargets(widgetId: string) {
@@ -4181,34 +4479,53 @@ function selectedCompensationTargets(widgetId: string) {
     .filter((id): id is string => !!id);
   return project.samples.filter((item) => ids.includes(item.id));
 }
-function updateCompensationDraftFromDOM(widgetId: string) {
-  const widget = sheet().widgets?.find((item): item is CompensationWidget => item.id === widgetId && item.type === "compensation");
-  const source = widget && compensationWidgetSample(widget);
-  if (!widget || !source) return;
-  const draft = structuredClone(compensationDraft(widget, source));
-  const enabled = document.querySelector<HTMLInputElement>(`[data-comp-enabled="${CSS.escape(widgetId)}"]`);
-  if (enabled) draft.enabled = enabled.checked;
-  for (const input of document.querySelectorAll<HTMLInputElement>(`[data-comp-matrix="${CSS.escape(widgetId)}"]`)) {
-    const row = Number(input.dataset.row), column = Number(input.dataset.column);
-    const valueRow = draft.values[row];
-    if (Number.isInteger(row) && row >= 0 && valueRow && Number.isInteger(column) && column >= 0 && column < valueRow.length)
-      valueRow[column] = input.value.trim() === "" ? Number.NaN : Number(input.value) / 100;
+function updateCompensationDraftFromDOM(input: HTMLInputElement) {
+  const widgetId = input.dataset.compMatrix ?? input.dataset.compEnabled;
+  const widget = sheet().widgets?.find(w => w.id === widgetId);
+  const source = widget?.type === "compensation" && compensationWidgetSample(widget);
+  if (!source) return;
+  const draft = structuredClone(compensationDraft(source));
+  if (input.dataset.compMatrix) {
+    draft.values[Number(input.dataset.row)][Number(input.dataset.column)] = input.valueAsNumber / 100;
+  } else draft.enabled = input.checked;
+  if (JSON.stringify(draft) === JSON.stringify(compensationDraft(source))) return;
+  if (!input.dataset.editing) {
+    remember();
+    input.dataset.editing = "true";
+    input.addEventListener("blur", () => delete input.dataset.editing, { once: true });
+  } else {
+    dirty = true;
+    editRevision++;
   }
-  compensationDrafts.set(compensationDraftKey(widget, source), draft);
-  const status = document.querySelector<HTMLElement>(`[data-comp-draft-status="${CSS.escape(widgetId)}"]`);
   const isPending = JSON.stringify(draft) !== JSON.stringify(source.compensation);
-  if (status) {
+  if (isPending) source.compensationDraft = draft;
+  else delete source.compensationDraft;
+  for (const other of sheet().widgets ?? []) {
+    if (other.type !== "compensation" || compensationWidgetSample(other)?.id !== source.id) continue;
+    const box = document.querySelector<HTMLElement>(`[data-compensation-widget="${CSS.escape(other.id)}"]`);
+    if (!box) continue;
+    const status = box.querySelector<HTMLElement>("[data-comp-draft-status]")!;
     status.textContent = isPending ? "未適用" : "適用済み";
     status.classList.toggle("pending", isPending);
+    box.querySelector<HTMLButtonElement>("[data-discard-comp]")!.hidden = !isPending;
+    if (other.id === widgetId) continue;
+    box.querySelector<HTMLInputElement>("[data-comp-enabled]")!.checked = draft.enabled;
+    box.querySelectorAll<HTMLInputElement>("[data-comp-matrix]").forEach(cell => {
+      const row = Number(cell.dataset.row), col = Number(cell.dataset.column);
+      const v = draft.values[row][col];
+      cell.value = Number.isFinite(v) ? String(+(v * 100).toFixed(6)) : "";
+      cell.classList.toggle("comp-edited", v !== source.compensation.values[row][col]);
+    });
   }
+  statusBar();
+  scheduleRecovery();
 }
 
 function applyCompensationWidget(widgetId: string) {
   const widget = sheet().widgets?.find((item): item is CompensationWidget => item.id === widgetId && item.type === "compensation");
   const source = widget && compensationWidgetSample(widget);
   if (!widget || !source) return;
-  updateCompensationDraftFromDOM(widgetId);
-  const config: Compensation = structuredClone(compensationDraft(widget, source));
+  const config: Compensation = structuredClone(compensationDraft(source));
   for (const valueRow of config.values) for (const value of valueRow) {
     if (!Number.isFinite(value)) {
       message("補正行列に有限の数値を入力してください。", true);
@@ -4227,12 +4544,14 @@ function applyCompensationWidget(widgetId: string) {
   }
   remember();
   compatible.forEach((target) => { target.compensation = structuredClone(config); });
-  if (compatible.some((target) => target.id === source.id))
-    compensationDrafts.set(compensationDraftKey(widget, source), structuredClone(config));
+  if (compatible.some(target => target.id === source.id)) delete source.compensationDraft;
+  resetTargets(widget);
   changed();
   message(`補正行列を適用しました: ${compatible.map((target) => target.name).join("、")}${compatible.length !== targets.length ? "（チャンネル不足の対象は除外）" : ""}`);
 }
 function applyDivaCompensationFromWidget(widgetId: string) {
+  const widget = sheet().widgets?.find(w => w.id === widgetId);
+  if (widget?.type !== "compensation") return;
   const selector = document.querySelector<HTMLSelectElement>(`[data-diva-comp-preset="${CSS.escape(widgetId)}"]`);
   const preset = project.divaCompensations?.find((item) => item.id === selector?.value);
   if (!preset) return;
@@ -4252,6 +4571,9 @@ function applyDivaCompensationFromWidget(widgetId: string) {
   remember();
   project.divaCompensations?.forEach((item) => { item.active = item.id === preset.id; });
   compatible.forEach((target) => { target.compensation = structuredClone(config); });
+  const source = compensationWidgetSample(widget);
+  if (source && compatible.includes(source)) delete source.compensationDraft;
+  resetTargets(widget);
   changed();
   message(`DIVA行列「${preset.name}」を適用しました: ${compatible.map((target) => target.name).join("、")}`);
 }
@@ -4284,6 +4606,12 @@ function wireInspector() {
   on("delete-gate", () => {
     const g = project.gates.find((g) => g.id === selectedGate);
     if (g) removeGate(g);
+  });
+  on("edit-boolean", () => {
+    const g = project.gates.find(g => g.id === selectedGate);
+    if (!g) return;
+    document.querySelector<HTMLDialogElement>("#properties-dialog")?.close();
+    openBoolean(gateScope(g) === "sample" ? g.sampleId : sampleId,undefined,g);
   });
   on("gate-child", () => {
     const g = project.gates.find((g) => g.id === selectedGate);
@@ -4324,7 +4652,9 @@ function undo(redo: boolean) {
   if (!from.length) return;
   editRevision++;
   to.push(clone());
+  reviewBefore = undefined;
   project = migrate(from.pop()!);
+  clearSelections();
   if (!sample()) sampleId = project.samples[0]?.id ?? "";
   selectedGate = "";
   dirty = true;
@@ -4628,7 +4958,9 @@ async function importData(source: "fcs" | "folder" | "diva", startNew = false) {
     for (const importedSheet of r.divaWorksheets ?? []) {
       const existing = project.worksheets!.find((item) => item.id === importedSheet.id);
       if (!existing) {
+        const existingWidgets = importedSheet.widgets?.length ?? 0;
         freshWorksheets.push(ensureDivaWorksheetDefaults(importedSheet));
+        for (const widget of importedSheet.widgets?.slice(existingWidgets) ?? []) placeWidget(importedSheet,widget);
         continue;
       }
       if (existing.divaSourceId && existing.divaSourceId === importedSheet.divaSourceId) {
@@ -4640,7 +4972,9 @@ async function importData(source: "fcs" | "folder" | "diva", startNew = false) {
           plot.y = structuredClone(importedPlot.y);
           plot.importedAxes = { x: structuredClone(importedPlot.x), y: structuredClone(importedPlot.y) };
         }
+        const count = existing.widgets?.length ?? 0;
         ensureDivaWorksheetDefaults(existing);
+        for (const widget of existing.widgets?.slice(count) ?? []) placeWidget(existing, widget);
         refreshedWorksheets++;
       }
     }
@@ -4698,16 +5032,22 @@ async function saveProject(saveAs = false) {
     // Include the resolved Global ranges in the saved worksheet, even on an immediate Ctrl+S.
     await jobs.whenIdle();
     const snapshot = clone();
+    for (const ws of snapshot.worksheets ?? [])
+      for (const w of ws.widgets ?? []) if (w.type === "compensation") resetTargets(w);
     const savedRevision = editRevision;
     const savedSample = sampleId;
     snapshot.activeSampleId = savedSample;
     snapshot.savedAt = Date.now();
-    await rpc("save", { path, project: snapshot });
+    const saved = await rpc<{fileVersion:string}>("save", {
+      path, project: snapshot, keepBackup: true,
+      expectedVersion: projectPath && pathKey(path) === pathKey(projectPath) ? fileVersion : undefined,
+    });
+    fileVersion = saved.fileVersion;
     projectPath = path;
     if (editRevision === savedRevision) { dirty = false; clearRecovery(); }
     project.savedAt = snapshot.savedAt;
     project.activeSampleId = savedSample;
-    message("プロジェクトと全ワークシートを保存しました。");
+    message("プロジェクトと全ワークシートを保存しました。" + (draftCount() ? "Compensationの下書きも保存しました。解析・出力には適用されません。" : ""));
     storeRecent(describeAnalysis(snapshot, path, savedSample));
     rememberView();
     render();
@@ -4818,15 +5158,15 @@ type PreparedPdf = { previewId: string; path: string; result: { outside?: number
 function printFontControl(autoFitFonts: boolean) {
   return `<label class="check"><input type="checkbox" data-preview-auto-font ${autoFitFonts ? "checked" : ""}> 印刷枠に合わせてフォントを自動調整</label>`;
 }
-function exactPdfPreviewDialog(prepared: PreparedPdf, worksheet: boolean, autoFitFonts: boolean): Promise<"save" | "cancel" | "regenerate"> {
+function exactPdfPreviewDialog(prepared: PreparedPdf, worksheet: boolean, autoFitFonts: boolean, checks: string): Promise<"save" | "cancel" | "regenerate"> {
   const dialog = document.createElement("dialog");
   dialog.className = "print-preview-dialog exact-pdf-dialog";
   dialog.setAttribute("aria-label", "生成済みPDFの印刷プレビュー");
   const result = prepared.result;
   const missing = result.missingPopulations ?? [];
   const notice = [
+    checks,
     `${result.pages ?? "?"}ページ`,
-    result.outside ? `印刷枠外 ${result.outside}項目` : "",
     missing.length ? `分画なし ${missing.length}件: ${missing.slice(0, 3).map((item) => `${item.sample} / ${item.population}`).join("、")}` : "",
   ].filter(Boolean).join(" · ");
   const url = convertFileSrc(prepared.path);
@@ -4911,20 +5251,19 @@ function printPreviewDialog(worksheet: boolean, options: PdfOptions): Promise<bo
     for (const page of printPages) {
       const scale = page.scale ?? 1;
       const coverage = printPageSize(page);
-      const safeMargin = 16 * scale;
-      const elements = group.elements.filter((item) =>
-        item.left >= page.left + safeMargin && item.top >= page.top + safeMargin &&
-        item.left + widthOf(item) <= page.left + coverage.width - safeMargin &&
-        item.top + heightOf(item) <= page.top + coverage.height - safeMargin,
-      );
+      const elements = group.elements.filter(item =>
+        item.left < page.left + coverage.width && item.top < page.top + coverage.height &&
+        item.left + widthOf(item) > page.left && item.top + heightOf(item) > page.top);
+      if (!worksheet && !elements.length) continue;
       pages.push({ sampleName: group.sampleName, page, elements });
     }
   }
+  if (!pages.length) { message("印刷枠内に出力対象がありません。", true); return Promise.resolve(null); }
   const missingPopulationCount = samplePages.reduce((count, group) => count + group.elements.filter((item) => item.missingPopulationPath !== undefined).length, 0);
   const dialog = document.createElement("dialog");
   dialog.className = "print-preview-dialog";
   dialog.setAttribute("aria-label", worksheet ? "ワークシート印刷プレビュー" : "全サンプル印刷プレビュー");
-  dialog.innerHTML = `<div class="print-preview-heading"><div><h2>印刷プレビュー</h2><p class="hint">${worksheet ? esc(sheet().name) : `${project.samples.length}サンプル · ${esc(sheet().name)}`} · 用紙内に入るワークシート項目を表示しています</p></div><button type="button" data-preview-close aria-label="閉じる">×</button></div><div class="print-preview-toolbar"><button type="button" data-preview-prev>← 前</button><strong data-preview-page-count></strong><button type="button" data-preview-next>次 →</button><span class="spacer"></span><span data-preview-orientation></span></div><div class="print-preview-toolbar">${printFontControl(false)}</div><div class="print-preview-scroll"><div class="print-preview-holder"><div class="print-preview-paper"></div></div></div><p class="print-preview-note">この画面は配置と表示項目の確認用です。プロットと統計値はPDF生成時にRで再計算するため、実PDFと描画細部が異なることがあります。印刷枠外の項目はPDFに含まれません.${missingPopulationCount ? ` 分画なし: ${missingPopulationCount}件。該当カードに要求した分画名を表示しています。` : ""}</p><div class="axis-dialog-actions"><button type="button" data-preview-cancel>キャンセル</button><button type="button" class="primary" data-preview-save>PDFを保存…</button></div>`;
+  dialog.innerHTML = `<div class="print-preview-heading"><div><h2>印刷プレビュー</h2><p class="hint">${worksheet ? esc(sheet().name) : `${project.samples.length}サンプル · ${esc(sheet().name)}`} · ${esc(printChecks(sheet(), options.plots, draftCount()).warnings || "印刷枠内の項目を表示")}</p></div><button type="button" data-preview-close aria-label="閉じる">×</button></div><div class="print-preview-toolbar"><button type="button" data-preview-prev>← 前</button><strong data-preview-page-count></strong><button type="button" data-preview-next>次 →</button><span class="spacer"></span><span data-preview-orientation></span></div><div class="print-preview-toolbar">${printFontControl(false)}</div><div class="print-preview-scroll"><div class="print-preview-holder"><div class="print-preview-paper"></div></div></div><p class="print-preview-note">この画面は配置と表示項目の確認用です。プロットと統計値はPDF生成時にRで再計算するため、実PDFと描画細部が異なることがあります。印刷枠外の項目はPDFに含まれません.${missingPopulationCount ? ` 分画なし: ${missingPopulationCount}件。該当カードに要求した分画名を表示しています。` : ""}</p><div class="axis-dialog-actions"><button type="button" data-preview-cancel>キャンセル</button><button type="button" class="primary" data-preview-save>PDFを保存…</button></div>`;
   document.body.append(dialog);
   let resolvePreview!: (result: boolean | null) => void;
   const previewResult = new Promise<boolean | null>((resolve) => { resolvePreview = resolve; });
@@ -5001,17 +5340,14 @@ function printPreviewDialog(worksheet: boolean, options: PdfOptions): Promise<bo
       if (item.kind === "compensation") {
         const widget = widgets.find((candidate) => candidate.id === item.sourceWidgetId);
         const target = sample(item.sampleId);
-        const compWidget = widget && widget.type === "compensation" ? widget : undefined;
-        const draft = compWidget && target ? compensationDrafts.get(compensationDraftKey(compWidget, target)) : undefined;
-        const draftPending = !!draft && !!target && JSON.stringify(draft) !== JSON.stringify(target.compensation);
-        const config = draftPending ? draft : target?.compensation;
+        const config = target?.compensation;
         const channels = config?.channels.filter((channel) => !widget || widget.type !== "compensation" || widget.visibleChannels === undefined || widget.visibleChannels.includes(channel)) ?? [];
         const indices = channels.map((channel) => config?.channels.indexOf(channel) ?? -1);
         const rows = channels.map((channel, row) => `<tr><th>${esc(channel)}</th>${indices.map((column) => `<td>${(((config?.values[indices[row]]?.[column] ?? 0) * 100)).toFixed(2)}%</td>`).join("")}</tr>`).join("");
         const matrix = channels.length
           ? `<div class="preview-compensation-table"><table><thead><tr><th>Detector</th>${channels.map((channel) => `<th>${esc(channel)}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>`
           : '<div class="preview-unavailable">表示する補償チャンネルがありません</div>';
-        return `<section class="preview-compensation" style="left:${left}px;top:${top}px;width:${width}px;height:${height}px"><strong>${esc(item.title)} · ${esc(target?.name ?? item.detail)}</strong><small>${config?.enabled ? "補正 ON" : "補正 OFF"}${draftPending ? " · 未適用draft" : ""}</small>${matrix}</section>`;
+        return `<section class="preview-compensation" style="left:${left}px;top:${top}px;width:${width}px;height:${height}px"><strong>${esc(item.title)} · ${esc(target?.name ?? item.detail)}</strong><small>${config?.enabled ? "補正 ON" : "補正 OFF"}</small>${matrix}</section>`;
       }
       if (item.missingPopulationPath !== undefined)
         return `<section class="preview-plot preview-missing" style="left:${left}px;top:${top}px;width:${width}px;height:${height}px"><strong>${esc(item.title)}</strong><small>${esc(item.detail)}</small><div>このサンプルに分画がありません<br><b>${esc(item.missingPopulationPath)}</b></div></section>`;
@@ -5047,7 +5383,9 @@ async function mayReplaceProject() {
 }
 async function openSavedAnalysis(path: string, manifest?: SourceManifest) {
   if (!(await mayReplaceProject())) { message("現在の解析を続けます。"); return; }
-  const p = await rpc<Project & { relinked?: boolean }>("load", { path, sourceFiles: manifest?.fcs });
+  const p = await rpc<Project & { relinked?: boolean; fileVersion?: string }>("load", { path, sourceFiles: manifest?.fcs, withVersion:true });
+  const revision = p.fileVersion;
+  delete p.fileVersion;
   if (manifest && !projectSources(p).some(source => sameExperiment(source,
     { xml: manifest.xml, hashes: [...new Set(manifest.fcs.map(f => f.md5))] }))) {
     throw new Error("履歴の保存先には別の実験の解析があります。「保存した解析を開く」からファイルを確認してください。");
@@ -5061,6 +5399,7 @@ async function openSavedAnalysis(path: string, manifest?: SourceManifest) {
   }
   resetWorkspace(migrate(p));
   projectPath = path;
+  fileVersion = revision;
   activeCard = sheet().plots[0]?.id ?? "";
   dirty = relinked;
   storeRecent(describeAnalysis(project, path, sampleId));
@@ -5074,24 +5413,41 @@ async function loadProject(recentPath?: string) {
     else message("現在の解析を続けます。");
   }, false);
 }
+async function preparePreview(payload: Record<string, unknown>) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "axis-dialog";
+  dialog.innerHTML = `<h2>PDFを生成中…</h2><progress></progress><p>${payload.action === "worksheet_report_pdf" ? project.samples.length + " サンプル · " : ""}${sheet().printPages?.length ?? 1} 印刷枠</p><button>生成を中止</button>`;
+  const stop = dialog.querySelector("button")!;
+  let cancelled = false;
+  stop.onclick = () => {
+    cancelled = true;
+    stop.disabled = true;
+    stop.textContent = "中止しています…";
+    void invoke("cancel_pdf_preview").catch(() => {});
+  };
+  dialog.oncancel = event => { event.preventDefault(); stop.click(); };
+  document.body.append(dialog);
+  dialog.showModal();
+  try {
+    const result = await invoke<PreparedPdf>("prepare_pdf_preview", {payload});
+    if (!cancelled) return result;
+    await invoke("release_pdf_preview", {previewId:result.previewId});
+  } catch (error) {
+    if (!cancelled) throw error;
+  } finally { dialog.close(); dialog.remove(); }
+  message("PDFの生成を中止しました。");
+}
 async function exportPdf(worksheet: boolean) {
+  if (worksheetMode() === "normal") worksheet = true;
+  await jobs.whenIdle();
   const options = worksheet
     ? { plots: true }
     : await reportOptionsDialog();
   if (!options) return;
   await runOperation("PDFを生成中…", async () => {
-    const printableWidgets = (sheet().widgets ?? []).map((widget) => {
-      const sampleId = printableWidgetSampleId(widget);
-      if (widget.type !== "compensation") return { ...widget, sampleId };
-      const source = compensationWidgetSample(widget);
-      const draft = source && compensationDrafts.get(compensationDraftKey(widget, source));
-      const draftPending = !!source && !!draft && JSON.stringify(draft) !== JSON.stringify(source.compensation);
-      return {
-        ...widget,
-        sampleId,
-        ...(draftPending && source ? { displayCompensation: structuredClone(draft), draftSampleId: source.id } : {}),
-      };
-    });
+    const printableWidgets = (sheet().widgets ?? []).map(widget =>
+      ({ ...widget, sampleId: printableWidgetSampleId(widget) }));
+    const checks = printChecks(sheet(), options.plots, draftCount()).warnings;
     const payload = {
       action: worksheet ? "worksheet_pdf" : "worksheet_report_pdf",
       project: clone(), sampleId,
@@ -5109,9 +5465,10 @@ async function exportPdf(worksheet: boolean) {
       try {
         for (;;) {
           message("PDFを生成中…");
-          prepared = await invoke<PreparedPdf>("prepare_pdf_preview", { payload: { ...payload, autoFitFonts } });
+          prepared = await preparePreview({ ...payload, autoFitFonts });
+          if (!prepared) return;
           message("生成済みPDFを確認中…");
-          const action = await exactPdfPreviewDialog(prepared, worksheet, autoFitFonts);
+          const action = await exactPdfPreviewDialog(prepared, worksheet, autoFitFonts, checks);
           if (action === "save") break;
           if (action === "cancel") { message("PDF出力をキャンセルしました。"); return; }
           await invoke("release_pdf_preview", { previewId: prepared.previewId });
@@ -5451,7 +5808,8 @@ function batchGates() {
         const g = structuredClone(original);
         g.id = ids.get(g.id)!;
         g.sampleId = id;
-        g.parent = g.parent === "root" ? "root" : ids.get(g.parent)!;
+        g.parent = ids.get(g.parent) ?? g.parent;
+        remapBoolean(g, ids);
         if (g.groupId) g.groupId = groups.get(g.groupId);
         project.gates.push(g);
       }
@@ -5464,14 +5822,15 @@ function batchGates() {
     );
   });
 }
+document.addEventListener("pointerdown", () => { gatePointer = false; }, true);
 document.addEventListener("pointerdown", event => {
-  document.querySelectorAll<HTMLDetailsElement>(".toolbar-menu[open]").forEach(menu => {
+  document.querySelectorAll<HTMLDetailsElement>(".workspace-heading details[open], .toolbar-menu[open]").forEach(menu => {
     if (!menu.contains(event.target as Node)) menu.open = false;
   });
 });
 document.addEventListener("keydown", (e) => {
   if (document.querySelector("dialog[open]")) return;
-  const menu = document.querySelector<HTMLDetailsElement>(".toolbar-menu[open]");
+  const menu = document.querySelector<HTMLDetailsElement>(".workspace-heading details[open], .toolbar-menu[open]");
   if (menu && e.key === "Escape") {
     e.preventDefault();
     menu.open = false;
@@ -5500,7 +5859,11 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     undo(e.key.toLowerCase() === "y" || e.shiftKey);
   }
+  if (e.altKey && e.key === "ArrowDown" && !editing) { e.preventDefault(); nextReview(); return; }
   if (e.key === "Escape") {
+    clearSelections();
+    project.selectedGate = "root";
+    syncWorksheetSelection();
     if (tool === "zoom-region") {
       setPlotTool("select");
       return;
@@ -5514,16 +5877,14 @@ document.addEventListener("keydown", (e) => {
     tool = "select";
     render();
   }
-  if (!editing && e.key === "Delete" && selectedWidgets.size) {
-    const widget = sheet().widgets?.find((item) => selectedWidgets.has(item.id));
-    if (widget) { e.preventDefault(); removeWidgets(widget); return; }
-  }
-  if (!editing && e.key === "Delete" && (selectedGates.size || selectedGate)) {
-    const selected = project.gates.filter((gate) => selectedGates.has(gate.id));
-    if (selected.length) removeGates(selected);
-    else {
-      const g = project.gates.find((gate) => gate.id === selectedGate);
-      if (g) removeGate(g);
+  if (!editing && e.key === "Delete" && !gesture && !e.repeat) {
+    const items = selectedWorksheetItems();
+    if (items.length) {
+      e.preventDefault();
+      deleteCards(items);
+    } else if (selectedGates.size) {
+      e.preventDefault();
+      removeGates(project.gates.filter(g => selectedGates.has(g.id)));
     }
   }
 });
@@ -5544,12 +5905,12 @@ if (isTauri()) {
         await confirm(
           operation
             ? "ファイル処理中です。終了しますか？"
-            : "未保存の変更があります。終了しますか？",
+            : draftCount() ? "未保存の変更と未適用のCompensationがあります。復旧用に記録して終了しますか？" : "未保存の変更があります。復旧用に記録して終了しますか？",
           { title: "FlowDaJo" },
         )
       ) {
-        writeRecovery();
-        await getCurrentWindow().destroy();
+        if (await writeRecovery()) await getCurrentWindow().destroy();
+        else message("復旧データを記録できません。別名で保存してから終了してください。", true);
       }
     }
   });

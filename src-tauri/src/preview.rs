@@ -28,7 +28,13 @@ pub fn prepare(script: PathBuf, storage: PathBuf, cache: PathBuf, mut payload: V
     let id = format!("{}-{now}-{}", std::process::id(), NEXT_ID.fetch_add(1, Ordering::Relaxed));
     let path = directory.join(format!("{id}.pdf"));
     payload["path"] = path.to_string_lossy().into_owned().into();
-    let report = match super::worker::call(script, storage, payload) {
+    // Isolate intermediate pages so cancelling the worker never leaves partial PDFs behind.
+    let staging = directory.join(&id);
+    std::fs::create_dir(&staging).map_err(|e| e.to_string())?;
+    payload["pageDirectory"] = staging.to_string_lossy().into_owned().into();
+    let result = super::worker::call(script, storage, payload);
+    let _ = std::fs::remove_dir_all(&staging);
+    let report = match result {
         Ok(value) => value,
         Err(error) => { let _ = std::fs::remove_file(&path); return Err(error); }
     };

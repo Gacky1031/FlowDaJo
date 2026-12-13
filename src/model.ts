@@ -125,6 +125,7 @@ export function createWorksheetTemplate(p: Project, worksheet: Worksheet, active
       const gate = p.gates.find((item) => item.id === id);
       if (!gate) throw Error(`テンプレートの分画IDが見つかりません: ${id}`);
       needed.add(id);
+      for (const term of gate.logic?.terms ?? []) includeAncestors(term.id);
       id = gate.parent;
     }
   };
@@ -238,7 +239,7 @@ export function applyWorksheetTemplate(
     let progress = false;
     for (const source of pending) {
       const parent = source.parent === "root" ? "root" : remapped.get(source.parent);
-      if (!parent) { rest.push(source); continue; }
+      if (!parent || source.logic?.terms.some(t => !remapped.has(t.id))) { rest.push(source); continue; }
       const scope = gateScope(source);
       const sampleId = scope === "global" ? (sampleMap[source.sampleId] ?? activeSampleId) : target(source.sampleId);
       const gate: Gate = {
@@ -248,6 +249,7 @@ export function applyWorksheetTemplate(
           const id = uid(); groups.set(source.groupId!, id); return id;
         })() } : {}),
       };
+      remapBoolean(gate, remapped);
       delete gate.divaSourceId;
       delete gate.divaTemplate;
       const overlapping = [...p.gates, ...additions].filter((item) =>
@@ -256,7 +258,7 @@ export function applyWorksheetTemplate(
       if (overlapping.length) {
         const sameShape = (item: Gate) => JSON.stringify([
           item.type, item.x, item.y, item.bounds, item.vertices, item.center,
-          item.quadrant, item.edgeExtent,
+          item.quadrant, item.edgeExtent, item.logic,
         ]);
         const reusable = overlapping.length === 1 && gateScope(overlapping[0]) === scope &&
           (scope === "global" || overlapping[0].sampleId === sampleId) &&
@@ -272,6 +274,8 @@ export function applyWorksheetTemplate(
     if (!progress) throw Error("テンプレートの分画階層に欠落または循環があります。");
     pending = rest;
   }
+  const conflict = booleanConflict([...p.gates,...additions]);
+  if (conflict) throw Error(conflict);
   const worksheet = structuredClone(template.worksheet);
   worksheet.id = uid();
   delete worksheet.divaSourceId;
@@ -456,6 +460,40 @@ export function migrate(p: Project): Project {
     p.activeWorksheet = p.worksheets[0].id;
   return p;
 }
+export function remapBoolean(gate: Gate, ids: Map<string,string>) {
+  if (gate.logic) gate.logic = {
+    ...gate.logic, terms:gate.logic.terms.map(t => ({...t, id:ids.get(t.id) ?? t.id})),
+  };
+}
+
+// Check both parent links and cross-branch references before committing structural edits.
+export function booleanConflict(gates: Gate[]): string | undefined {
+  const byId = new Map(gates.map(g => [g.id,g]));
+  const visited = new Set<string>(), path = new Set<string>();
+  const check = (g: Gate): string | undefined => {
+    if (visited.has(g.id)) return;
+    if (path.has(g.id)) return `「${g.name}」を含む循環参照があります。`;
+    path.add(g.id);
+    const inputs = g.logic?.terms.map(t => t.id) ?? [];
+    if (g.type === "boolean" && (!inputs.length || !["and","or"].includes(g.logic!.operator) ||
+        new Set(inputs).size !== inputs.length)) return `「${g.name}」の条件が不正です。`;
+    if (g.parent !== "root") inputs.push(g.parent);
+    for (const id of inputs) {
+      const source = byId.get(id);
+      if (!source || (gateScope(source) === "sample" && (gateScope(g) === "global" || source.sampleId !== g.sampleId)))
+        return `「${g.name}」が参照する分画がなくなるか、適用範囲が一致しません。先にブーリアンゲートの条件を変更するか削除してください。`;
+      const error = check(source);
+      if (error) return error;
+    }
+    path.delete(g.id);
+    visited.add(g.id);
+  };
+  for (const gate of gates) if (gate.type === "boolean") {
+    const problem = check(gate);
+    if (problem) return problem;
+  }
+}
+
 export function deleteBranch(p: Project, gate: Gate) {
   const ids = new Set([gate.id]);
   if (gate.groupId) {
